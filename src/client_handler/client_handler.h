@@ -24,6 +24,7 @@
 
 
 class ClientHandler : public CefClient,
+                      public CefFrameHandler,
                       public ContextMenuHandler,
                       public DialogHandler,
                       public DisplayHandler,
@@ -60,6 +61,10 @@ public:
         return this;
     }
 
+    CefRefPtr<CefFrameHandler> GetFrameHandler() override {
+        return this;
+    }
+
     CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override {
         return this;
     }
@@ -89,6 +94,9 @@ public:
                                   CefProcessId source_process,
                                   CefRefPtr<CefProcessMessage> message
                                   ) override;
+
+    void OnFrameDestroyed(CefRefPtr<CefBrowser> browser,
+                          CefRefPtr<CefFrame> frame) override;
 
 private:
   IMPLEMENT_REFCOUNTING(ClientHandler);

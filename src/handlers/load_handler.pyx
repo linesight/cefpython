@@ -14,6 +14,11 @@ cdef public void LoadHandler_OnLoadingStateChange(
     cdef PyBrowser pyBrowser
     cdef object callback
     try:
+        # The old main frame of a cross-process navigation is removed after
+        # its OnFrameDestroyed, with no further event. This also sends the
+        # releases that waited while a restored page was cached.
+        if not isLoading:
+            PruneMissingFrameCallbacks(cefBrowser)
         pyBrowser = GetPyBrowser(cefBrowser, "OnLoadingStateChange")
         callback = pyBrowser.GetClientCallback("OnLoadingStateChange")
         if callback:

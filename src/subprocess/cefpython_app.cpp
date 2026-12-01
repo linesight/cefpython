@@ -24,6 +24,7 @@
 #include <algorithm>
 #include "v8utils.h"
 #include "javascript_callback.h"
+#include "python_callback.h"
 #include "v8function_handler.h"
 
 #ifdef BROWSER_PROCESS
@@ -203,6 +204,7 @@ void CefPythonApp::OnContextCreated(CefRefPtr<CefBrowser> browser,
                      " V8 context (e.g. DevTools), skipping";
         return;
     }
+    PythonCallbacksContextCreated(frame, context);
     CefRefPtr<CefProcessMessage> message = CefProcessMessage::Create(
             "OnContextCreated");
     CefRefPtr<CefListValue> arguments = message->GetArgumentList();
@@ -261,10 +263,13 @@ void CefPythonApp::OnContextReleased(CefRefPtr<CefBrowser> browser,
     // ------------------------------------------------------------------------
     // 2. Remove python callbacks for a frame.
     // ------------------------------------------------------------------------
-    // This is already done via RemovePyFrame called from
-    // V8ContextHandler_OnContextReleased.
+    // The browser drops this frame's python callbacks on
+    // V8ContextHandler_OnContextReleased (RemovePyFrame), when V8 collects
+    // them, or when it no longer finds the frame (PruneMissingFrameCallbacks).
     // If this is the main frame then in LifespanHandler_BeforeClose()
     // we're calling RemovePythonCallbacksForBrowser().
+    // Drop this context's dispatcher and FinalizationRegistry.
+    PythonCallbacksContextReleased(frame, context);
     // ------------------------------------------------------------------------
     // 3. Clear javascript callbacks.
     // ------------------------------------------------------------------------
@@ -346,6 +351,15 @@ bool CefPythonApp::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser,
             LOG(ERROR) << "[renderer] OnProcessMessageReceived:"
                           " invalid arguments, expected first argument to be"
                           " a javascript callback (int)";
+            return false;
+        }
+    } else if (messageName == "ReleaseJavascriptCallback") {
+        if (args->GetSize() == 1 && args->GetType(0) == VTYPE_INT) {
+            RemoveJavascriptCallback(args->GetInt(0));
+        } else {
+            LOG(ERROR) << "[renderer] OnProcessMessageReceived:"
+                          " invalid arguments,"
+                          " messageName=ReleaseJavascriptCallback";
             return false;
         }
     }
