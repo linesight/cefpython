@@ -53,6 +53,24 @@ cdef public void RemovePythonCallbacksForFrame(
         (exc_type, exc_value, exc_trace) = sys.exc_info()
         sys.excepthook(exc_type, exc_value, exc_trace)
 
+cdef public void RemovePythonCallback(
+        int browserId,
+        CefString frameId,
+        int callbackId
+        ) noexcept with gil:
+    # Called when the renderer freed the javascript function. Only the
+    # frame the callback was sent to may release it.
+    cdef tuple value
+    try:
+        global g_pythonCallbacks
+        value = g_pythonCallbacks.get(callbackId)
+        if value and value[0] == browserId \
+                and value[1] == CefToPyString(frameId):
+            del g_pythonCallbacks[callbackId]
+    except:
+        (exc_type, exc_value, exc_trace) = sys.exc_info()
+        sys.excepthook(exc_type, exc_value, exc_trace)
+
 cdef void RemovePythonCallbacksForBrowser(
         int browserId) except *:
     cdef list toRemove = []

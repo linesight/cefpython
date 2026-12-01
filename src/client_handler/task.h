@@ -6,10 +6,13 @@
 
 #include "common/cefpython_public_api.h"
 #include "include/cef_cookie.h"
+#include "include/cef_frame.h"
 #include "include/cef_task.h"
 
 void PostTaskWrapper(int threadId, int64_t taskId);
 void PostDelayedTaskWrapper(int threadId, int64_t delay_ms, int64_t taskId);
+
+void PostReleaseJavascriptCallback(CefRefPtr<CefFrame> frame, int callbackId);
 
 CefRefPtr<CefTask> CreateTask_SetCookie(
         CefCookieManager* obj,

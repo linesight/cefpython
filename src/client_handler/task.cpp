@@ -28,6 +28,24 @@ void PostDelayedTaskWrapper(int threadId, int64_t delay_ms, int64_t taskId) {
     );
 }
 
+static void SendReleaseJavascriptCallback(CefRefPtr<CefFrame> frame,
+                                          int callbackId) {
+    if (!frame->IsValid()) {
+        return;
+    }
+    CefRefPtr<CefProcessMessage> message =
+            CefProcessMessage::Create("ReleaseJavascriptCallback");
+    message->GetArgumentList()->SetInt(0, callbackId);
+    frame->SendProcessMessage(PID_RENDERER, message);
+}
+
+void PostReleaseJavascriptCallback(CefRefPtr<CefFrame> frame, int callbackId) {
+    // Posted even on the UI thread, so that it runs after a call that
+    // another thread has already posted (see CefFrame::SendProcessMessage).
+    CefPostTask(TID_UI, CefCreateClosureTask(base::BindOnce(
+            &SendReleaseJavascriptCallback, frame, callbackId)));
+}
+
 CefRefPtr<CefTask> CreateTask_SetCookie(
         CefCookieManager* obj,
         const CefString& url,

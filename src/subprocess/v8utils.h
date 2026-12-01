@@ -26,13 +26,17 @@ CefRefPtr<CefDictionaryValue> V8ObjectToCefDictionaryValue(
 // CEF values to V8 values.
 // ----------------------------------------------------------------------------
 
+// |releasable|: see CreatePythonCallbackFunction().
 CefV8ValueList CefListValueToCefV8ValueList(
-        CefRefPtr<CefListValue> listValue);
+        CefRefPtr<CefListValue> listValue,
+        bool releasable=false);
 
 CefRefPtr<CefV8Value> CefListValueToV8Value(
         CefRefPtr<CefListValue> listValue,
-        int nestingLevel=0);
+        int nestingLevel=0,
+        bool releasable=false);
 
 CefRefPtr<CefV8Value> CefDictionaryValueToV8Value(
         CefRefPtr<CefDictionaryValue> dictValue,
-        int nestingLevel=0);
+        int nestingLevel=0,
+        bool releasable=false);

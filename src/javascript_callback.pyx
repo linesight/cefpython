@@ -18,12 +18,32 @@ cdef JavascriptCallback CreateJavascriptCallback(int callbackId,
 
     return jsCallback
 
+# no_gc_clear: __dealloc__ needs self.frame also when a reference
+# cycle is collected.
+@cython.no_gc_clear
 cdef class JavascriptCallback:
     """A javascript callback object may still live while browser/frame
     are destroyed. Always check frame/browser for None value."""
     cdef int callbackId
     cdef PyFrame frame
     cdef py_string functionName
+
+    def __dealloc__(self):
+        # The renderer keeps the javascript function until it gets
+        # this release or the frame's V8 context is released.
+        if g_shutdown_called or self.frame is None:
+            return
+        if not self.frame.cefFrame.get() \
+                or not self.frame.cefFrame.get().IsValid():
+            return
+        PostReleaseJavascriptCallback(self.frame.cefFrame, self.callbackId)
+
+    def __copy__(self):
+        # A copy would release the javascript function when freed.
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
 
     def Call(self, *args):
         # Send process message "ExecuteJavascriptCallback".
@@ -38,7 +58,10 @@ cdef class JavascriptCallback:
                 Debug("JavascriptCallback.Call(): frame is no longer valid,"
                       " callbackId = %s" % self.callbackId)
                 return
-            GetPyBrowser(cefBrowser).GetMainFrame().SendProcessMessage(
+            # Send through the callback's own frame: callback ids are
+            # unique only within its renderer process, and the release
+            # from __dealloc__ takes the same route.
+            self.frame.SendProcessMessage(
                     cef_types.PID_RENDERER,
                     self.frame.GetIdentifier(),
                     "ExecuteJavascriptCallback",

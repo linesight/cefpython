@@ -103,9 +103,9 @@ cdef void RemovePyFrame(int browserId, str frameId) except *:
         del pyFrame
         del g_pyFrames[uniqueFrameId]
         g_unreferenced_frames.append(uniqueFrameId)
-        RemovePythonCallbacksForFrame(frameId)
     else:
         Debug("RemovePyFrame() FAILED: uniqueFrameId = %s" % uniqueFrameId)
+    RemovePythonCallbacksForFrame(frameId)
 
 cdef void RemovePyFramesForBrowser(int browserId) except *:
     # Called from LifespanHandler_BeforeClose().

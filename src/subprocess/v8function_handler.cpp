@@ -21,6 +21,11 @@ bool V8FunctionHandler::Execute(const CefString& functionName,
     CefRefPtr<CefV8Context> context =  CefV8Context::GetCurrentContext();
     CefRefPtr<CefBrowser> browser = context.get()->GetBrowser();
     CefRefPtr<CefFrame> frame = context.get()->GetFrame();
+    if (!browser.get() || !frame.get()) {
+        LOG(ERROR) << "[renderer] V8FunctionHandler::Execute():"
+                      " the context has no browser or frame";
+        return false;
+    }
     if (pythonCallbackId_) {
         LOG(INFO) << "[renderer] V8FunctionHandler::Execute():"
                      " python callback";

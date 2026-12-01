@@ -24,6 +24,7 @@
 #include <algorithm>
 #include "v8utils.h"
 #include "javascript_callback.h"
+#include "python_callback.h"
 #include "v8function_handler.h"
 
 #ifdef BROWSER_PROCESS
@@ -185,6 +186,7 @@ void CefPythonApp::OnContextCreated(CefRefPtr<CefBrowser> browser,
                      " V8 context (e.g. DevTools), skipping";
         return;
     }
+    PythonCallbacksContextCreated(frame, context);
     CefRefPtr<CefProcessMessage> message = CefProcessMessage::Create(
             "OnContextCreated");
     CefRefPtr<CefListValue> arguments = message->GetArgumentList();
@@ -243,6 +245,7 @@ void CefPythonApp::OnContextReleased(CefRefPtr<CefBrowser> browser,
     // 3. Clear javascript callbacks.
     // ------------------------------------------------------------------------
     RemoveJavascriptCallbacksForFrame(frame);
+    PythonCallbacksContextReleased(frame, context);
 }
 
 void CefPythonApp::OnUncaughtException(CefRefPtr<CefBrowser> browser,
@@ -297,6 +300,15 @@ bool CefPythonApp::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser,
             LOG(ERROR) << "[renderer] OnProcessMessageReceived:"
                           " invalid arguments, expected first argument to be"
                           " a javascript callback (int)";
+            return false;
+        }
+    } else if (messageName == "ReleaseJavascriptCallback") {
+        if (args->GetSize() == 1 && args->GetType(0) == VTYPE_INT) {
+            RemoveJavascriptCallback(args->GetInt(0));
+        } else {
+            LOG(ERROR) << "[renderer] OnProcessMessageReceived:"
+                          " invalid arguments,"
+                          " messageName=ReleaseJavascriptCallback";
             return false;
         }
     }

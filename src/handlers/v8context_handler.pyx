@@ -79,13 +79,18 @@ cdef public void V8ContextHandler_OnContextReleased(
             RemovePyFrame(browserId, CefToPyString(frameId))
             return
         pyFrame = GetPyFrameById(browserId, CefToPyString(frameId))
-        # Frame may already be destroyed while IPC messaging was executing
-        # (Issue #431).
-        if pyFrame:
-            clientCallback = pyBrowser.GetClientCallback("OnContextReleased")
-            if clientCallback:
-                clientCallback(browser=pyBrowser, frame=pyFrame)
-        RemovePyFrame(browserId, CefToPyString(frameId))
+        try:
+            # Frame may already be destroyed while IPC messaging was
+            # executing (Issue #431).
+            if pyFrame:
+                clientCallback = pyBrowser.GetClientCallback(
+                        "OnContextReleased")
+                if clientCallback:
+                    clientCallback(browser=pyBrowser, frame=pyFrame)
+        finally:
+            # Also when the client callback raised, so that the frame's
+            # python callbacks are freed.
+            RemovePyFrame(browserId, CefToPyString(frameId))
     except:
         (exc_type, exc_value, exc_trace) = sys.exc_info()
         sys.excepthook(exc_type, exc_value, exc_trace)

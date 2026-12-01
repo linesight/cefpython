@@ -115,6 +115,20 @@ bool ClientHandler::OnProcessMessageReceived(
                           " messageName=ExecutePythonCallback";
             return false;
         }
+    } else if (messageName == "ReleasePythonCallback") {
+        CefRefPtr<CefListValue> arguments = message->GetArgumentList();
+        if (arguments->GetSize() == 1
+                && arguments->GetType(0) == VTYPE_INT) { // callbackId
+            RemovePythonCallback(browser->GetIdentifier(),
+                                 frame->GetIdentifier(),
+                                 arguments->GetInt(0));
+            return true;
+        } else {
+            LOG(ERROR) << "OnProcessMessageReceived():"
+                          " invalid arguments,"
+                          " messageName=ReleasePythonCallback";
+            return false;
+        }
     }
     return false;
 }

@@ -66,8 +66,14 @@ bool ExecuteJavascriptCallback(int callbackId, CefRefPtr<CefListValue> args) {
     CefRefPtr<CefFrame> frame = it->second.first;
     CefRefPtr<CefV8Value> callback = it->second.second;
     CefRefPtr<CefV8Context> context = frame->GetV8Context();
-    context->Enter();
-    CefV8ValueList v8Arguments = CefListValueToCefV8ValueList(args);
+    if (!context.get() || !context->Enter()) {
+        LOG(ERROR) << "[renderer] ExecuteJavascriptCallback():"
+                      " cannot enter the frame's V8 context";
+        return false;
+    }
+    // Each python callback in |args| has its own id, so it may be
+    // released when V8 frees its function.
+    CefV8ValueList v8Arguments = CefListValueToCefV8ValueList(args, true);
     CefRefPtr<CefV8Value> v8ReturnValue = callback->ExecuteFunction(
             nullptr, v8Arguments);
     if (v8ReturnValue.get()) {
@@ -103,4 +109,8 @@ void RemoveJavascriptCallbacksForFrame(CefRefPtr<CefFrame> frame) {
             ++it;
         }
     }
+}
+
+void RemoveJavascriptCallback(int callbackId) {
+    g_jsCallbackMap.erase(callbackId);
 }
