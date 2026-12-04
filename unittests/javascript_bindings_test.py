@@ -59,6 +59,25 @@ BLOCKING_LOOP = VARIANT in ("loop", "blankloop")
 
 
 TRACE = bool(os.environ.get("CEFPYTHON_TEST_TRACE"))
+UI_CALLS = []  # (start epoch, seconds) of each MessageLoopWork() when tracing
+
+
+def wait_polling(condition, timeout):
+    """run_message_loop_until() that, when tracing, times each call of
+    MessageLoopWork(). A long call is the UI thread busy with a task."""
+    if not TRACE:
+        return run_message_loop_until(condition, timeout)
+    deadline = time.monotonic() + timeout
+    while True:
+        started = time.time()
+        began = time.monotonic()
+        cef.MessageLoopWork()
+        UI_CALLS.append((started, time.monotonic() - began))
+        if condition():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
 
 
 def trace_snapshot(marks, console_messages):
@@ -85,9 +104,16 @@ def trace_snapshot(marks, console_messages):
         words = message.split(" ")
         if len(words) == 3 and words[0] == "TRACE":
             pages[words[1]] = float(words[2]) / 1000.0
+    # The calls of MessageLoopWork() up to a second after the iframe tag
+    tag = pages.get("iframe-tag")
+    calls = [c for c in UI_CALLS if tag is None or c[0] < tag + 1.0]
+    longest = sorted(calls, key=lambda c: -c[1])[:6]
     print("TRACE_JSON " + json.dumps({
         "browser_start": me.create_time(), "marks": marks, "pages": pages,
-        "procs": procs}))
+        "procs": procs,
+        "ui_calls": {"n": len(calls),
+                     "longest": [[round(s, 4), round(d, 4)]
+                                 for s, d in longest]}}))
 
 
 def slow_ui_thread():
@@ -119,7 +145,7 @@ def run_steps_polling(steps):
     try:
         request = next(steps)
         while True:
-            request = steps.send(run_message_loop_until(*request))
+            request = steps.send(wait_polling(*request))
     except StopIteration:
         pass
 
