@@ -38,8 +38,62 @@ import http.server
 import os
 import sys
 import threading
+import time
+
+import _common
 
 TIMEOUT = 20
+
+# Loop experiment: CEFPYTHON_TEST_VARIANT selects how the test starts its
+# browser and how it waits.
+#   baseline   MessageLoopWork() polling, the browser starts on the page
+#   blank      the same polling, the browser starts on about:blank and then
+#              loads the page
+#   loop       a blocking cef.MessageLoop() for each wait
+#   blankloop  both of the above
+VARIANT = os.environ.get("CEFPYTHON_TEST_VARIANT", "baseline")
+assert VARIANT in ("baseline", "blank", "loop", "blankloop"), VARIANT
+START_BLANK = VARIANT in ("blank", "blankloop")
+BLOCKING_LOOP = VARIANT in ("loop", "blankloop")
+
+
+def run_message_loop_until(condition, timeout=_common.MESSAGE_LOOP_TIMEOUT):
+    """Shadows _common.run_message_loop_until()."""
+    if not BLOCKING_LOOP:
+        return _common.run_message_loop_until(condition, timeout)
+    deadline = time.monotonic() + timeout
+    outcome = []
+
+    def poll():
+        try:
+            done = condition()
+        except BaseException as exc:
+            outcome.append(exc)
+        else:
+            if done:
+                outcome.append(True)
+            elif time.monotonic() >= deadline:
+                outcome.append(False)
+            else:
+                cef.PostDelayedTask(cef.TID_UI, 10, poll)
+                return
+        cef.QuitMessageLoop()
+
+    cef.PostTask(cef.TID_UI, poll)
+    cef.MessageLoop()
+    if not outcome:
+        return False
+    if isinstance(outcome[0], BaseException):
+        raise outcome[0]
+    return outcome[0]
+
+
+def do_message_loop_work(work_loops):
+    """Shadows _common.do_message_loop_work()."""
+    if not BLOCKING_LOOP:
+        _common.do_message_loop_work(work_loops)
+    else:
+        run_message_loop_until(lambda: False, work_loops * 0.01)
 
 # Each document logs the bindings that its first script sees, and again a
 # bit later, with a random id of the document. It waits for the bindings,
@@ -136,6 +190,7 @@ class JavascriptBindingsChecks(object):
         print("CEF Python {ver}".format(ver=cef.__version__))
         print("Python {ver}".format(ver=sys.version[:6]))
         print("Switches: {switches}".format(switches=self.SWITCHES))
+        print("Variant: {variant}".format(variant=VARIANT))
 
         server = PageServer()
         thread = threading.Thread(target=server.serve_forever)
@@ -164,11 +219,14 @@ class JavascriptBindingsChecks(object):
 
         external = External(self)
         handler = Handler()
-        browser = cef.CreateBrowserSync(url=server.main_url,
+        first_url = "about:blank" if START_BLANK else server.main_url
+        browser = cef.CreateBrowserSync(url=first_url,
                                         window_title="Javascript bindings")
         browser.SetClientHandler(handler)
         bindings = create_bindings(external, True, 1)
         browser.SetJavascriptBindings(bindings)
+        if START_BLANK:
+            browser.LoadUrl(server.main_url)
         subtest_message("cef.CreateBrowserSync() ok")
 
         # 1. Both frames call the "register" binding.

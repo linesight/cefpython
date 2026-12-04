@@ -1,0 +1,189 @@
+name: Loop test Linux
+
+on:
+  push:
+    branches: ["ci-loop-experiment"]
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: "Iterations per shard (each runs every variant and both cases)"
+        type: string
+        default: "1"
+      variants:
+        description: "Comma separated test variants"
+        type: string
+        default: "baseline,blank,loop"
+
+jobs:
+  download-cef:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      cef_version: ${{ steps.cef-version.outputs.value }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Read CEF version
+        id: cef-version
+        run: |
+          ver=$(grep -oP '(?<=#define CEF_VERSION ")[^"]+' src/version/cef_version_linux.h)
+          echo "value=$ver" >> $GITHUB_OUTPUT
+
+      - name: Cache CEF binaries
+        uses: actions/cache@v5
+        with:
+          path: |
+            build/cef_binary_*
+            build/cef*_linux64
+          key: cef-linux64-${{ hashFiles('tools/download_cef.py', 'tools/automate.py') }}-${{ steps.cef-version.outputs.value }}
+
+      - name: Install build tools
+        run: python tools/requirements.py
+
+      - name: Download CEF binaries
+        run: python tools/download_cef.py
+
+  build:
+    needs: download-cef
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Restore CEF cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            build/cef_binary_*
+            build/cef*_linux64
+          key: cef-linux64-${{ hashFiles('tools/download_cef.py', 'tools/automate.py') }}-${{ needs.download-cef.outputs.cef_version }}
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-3-dev \
+            libglib2.0-dev libx11-dev \
+            libnss3-dev libatk1.0-dev \
+            libxcomposite-dev libxdamage-dev libxext-dev \
+            libxfixes-dev libxrandr-dev libxrender-dev
+
+      - name: Install build tools
+        run: python tools/requirements.py
+
+      - name: Prepare prebuilt CEF
+        run: python tools/automate.py --prebuilt-cef
+
+      - name: Build wheel
+        run: python tools/build.py --wheel
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheel-py3.13
+          path: build/dist/*.whl
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  loop:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        stress: [false, true]
+        shard: [1, 2]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install runtime dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-3-0 \
+            libnss3 libatk1.0-0 libatk-bridge2.0-0 \
+            libx11-6 libxcomposite1 libxdamage1 libxext6 \
+            libxfixes3 libxrandr2 libxrender1 \
+            libglib2.0-0 xvfb
+
+      - name: Download wheel
+        uses: actions/download-artifact@v8
+        with:
+          name: wheel-py3.13
+          path: build/dist
+
+      - name: Install wheel
+        run: pip install build/dist/*.whl
+
+      - name: Run the loop
+        run: |
+          if [ "${{ matrix.stress }}" = "true" ]; then
+            for i in $(seq "$(nproc)"); do yes > /dev/null & done
+          fi
+          rc=0
+          xvfb-run -a python .github/ci_loop.py run \
+              --runs "${{ inputs.runs || '1' }}" \
+              --variants "${{ inputs.variants || 'baseline,blank,loop' }}" \
+              --label "linux-${{ matrix.stress && 'stress' || 'idle' }}" \
+              --seed "${{ matrix.shard }}" \
+              --out loop-out || rc=$?
+          kill $(jobs -p) 2>/dev/null || true
+          exit $rc
+
+      - name: Summarize this shard
+        if: always()
+        run: python .github/ci_loop.py report loop-out >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: loop-linux-stress-${{ matrix.stress }}-shard-${{ matrix.shard }}
+          path: loop-out
+          retention-days: 7
+
+  report:
+    needs: loop
+    if: ${{ !cancelled() && needs.loop.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Download results
+        uses: actions/download-artifact@v8
+        with:
+          pattern: loop-linux-*
+          path: loop-all
+
+      - name: Combined table
+        run: python .github/ci_loop.py report loop-all | tee -a "$GITHUB_STEP_SUMMARY"
