@@ -36,6 +36,14 @@ import tempfile
 # Command line args
 CUSTOM_CMDLINE_ARG = ""
 
+# When a new cross-site iframe gets no CefBrowser, CEF logs this message and
+# bindings, javascript callbacks and the V8 context handler do not work in
+# that frame. This is a race in CEF, not a failure of the code under test. An
+# isolated test case that failed and logged it is run again. Any other
+# failure, including any other timeout, fails at once.
+CEF_BROWSER_INFO_TIMEOUT = "Timeout of new browser info response"
+ISOLATED_TEST_ATTEMPTS = 3
+
 
 def main(file_arg=""):
     # type: (str) -> None
@@ -152,36 +160,18 @@ class TestRunner(object):
             for testcase in suite:
                 testcase_id = testcase.id()
                 break
-            # Run test using new instance of Python interpreter.
-            # Timeout guards against CEF shutdown hangs blocking CI forever.
-            ISOLATED_TEST_TIMEOUT = 120  # seconds
-            # Unique root_cache_path, removed after the test process exits,
-            # because on Windows CEF keeps some files in it open until then
-            # (Issue #685).
-            root_cache_path = tempfile.mkdtemp(prefix="cefpython_tests_")
-            env = os.environ.copy()
-            env["CEFPYTHON_TEST_ROOT_CACHE_PATH"] = root_cache_path
-            try:
-                output = subprocess.check_output(
-                        [sys.executable, "_test_runner.py", testcase_id,
-                         CUSTOM_CMDLINE_ARG],
-                        stderr=subprocess.STDOUT,
-                        timeout=ISOLATED_TEST_TIMEOUT,
-                        env=env)
-                exit_code = 0
-            except subprocess.TimeoutExpired as exc:
-                output = (exc.output or b"") + (
-                        "\n[_test_runner.py] ERROR: isolated test timed out"
-                        " after {sec}s\n".format(sec=ISOLATED_TEST_TIMEOUT)
-                        .encode("utf-8"))
-                exit_code = 1
-            except subprocess.CalledProcessError as exc:
-                output = exc.output
-                exit_code = exc.returncode
-            finally:
-                shutil.rmtree(root_cache_path, ignore_errors=True)
-            if type(output) != str:
-                output = output.decode("utf-8", errors="replace")
+            output, exit_code = self._run_isolated_testcase(testcase_id)
+            for attempt in range(2, ISOLATED_TEST_ATTEMPTS + 1):
+                if not exit_code or CEF_BROWSER_INFO_TIMEOUT not in output:
+                    break
+                # Keep the output of the failed attempt in the log
+                sys.stdout.write(output)
+                print("[_test_runner.py] WARNING: CEF logged \"{msg}\", "
+                      "running {testcase} again (attempt {attempt} of {max})"
+                      .format(msg=CEF_BROWSER_INFO_TIMEOUT,
+                              testcase=testcase_id, attempt=attempt,
+                              max=ISOLATED_TEST_ATTEMPTS))
+                output, exit_code = self._run_isolated_testcase(testcase_id)
             # Fetch number of sub-tests ran from output
             match = re.search(r"^Ran (\d+) sub-tests in \w+", output,
                               re.MULTILINE)
@@ -194,9 +184,6 @@ class TestRunner(object):
                 self.cefpython_version = match.group(1)
             # Write original output
             sys.stdout.write(output)
-            if os.path.exists(root_cache_path):
-                print("[_test_runner.py] WARNING: could not remove "
-                      + root_cache_path)
             # If tests failed parse output for errors/failures
             if exit_code:
                 if output:
@@ -220,6 +207,44 @@ class TestRunner(object):
 
         # Update ran
         self.ran += self._count_suites(suites)
+
+    def _run_isolated_testcase(self, testcase_id):
+        # type: (str) -> tuple
+        """Run a test case using new instance of Python interpreter.
+        Returns its output as str and its exit code."""
+        # Timeout guards against CEF shutdown hangs blocking CI forever.
+        ISOLATED_TEST_TIMEOUT = 120  # seconds
+        # Unique root_cache_path, removed after the test process exits,
+        # because on Windows CEF keeps some files in it open until then
+        # (Issue #685).
+        root_cache_path = tempfile.mkdtemp(prefix="cefpython_tests_")
+        env = os.environ.copy()
+        env["CEFPYTHON_TEST_ROOT_CACHE_PATH"] = root_cache_path
+        try:
+            output = subprocess.check_output(
+                    [sys.executable, "_test_runner.py", testcase_id,
+                     CUSTOM_CMDLINE_ARG],
+                    stderr=subprocess.STDOUT,
+                    timeout=ISOLATED_TEST_TIMEOUT,
+                    env=env)
+            exit_code = 0
+        except subprocess.TimeoutExpired as exc:
+            output = (exc.output or b"") + (
+                    "\n[_test_runner.py] ERROR: isolated test timed out"
+                    " after {sec}s\n".format(sec=ISOLATED_TEST_TIMEOUT)
+                    .encode("utf-8"))
+            exit_code = 1
+        except subprocess.CalledProcessError as exc:
+            output = exc.output
+            exit_code = exc.returncode
+        finally:
+            shutil.rmtree(root_cache_path, ignore_errors=True)
+        if type(output) != str:
+            output = output.decode("utf-8", errors="replace")
+        if os.path.exists(root_cache_path):
+            print("[_test_runner.py] WARNING: could not remove "
+                  + root_cache_path)
+        return output, exit_code
 
     def _count_suites(self, suites):
         # type: (unittest.TestSuite) -> int
