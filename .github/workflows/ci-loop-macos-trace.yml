@@ -1,0 +1,97 @@
+name: Loop trace macOS
+
+# Runs the loop on a wheel built by an earlier run, so only the loop jobs need
+# a macOS runner.
+
+on:
+  push:
+    branches: ["ci-loop-experiment"]
+    paths: [".github/workflows/ci-loop-macos-trace.yml"]
+  workflow_dispatch:
+    inputs:
+      wheel_run_id:
+        description: "Run that uploaded the wheel-py3.13 artifact"
+        type: string
+        default: "47419227233"
+      runs:
+        description: "Iterations per shard (each runs every variant and both cases)"
+        type: string
+        default: "6"
+      variants:
+        description: "Comma separated test variants"
+        type: string
+        default: "baseline,blank,blankwait"
+
+jobs:
+  loop:
+    runs-on: macos-15
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Download wheel
+        uses: actions/download-artifact@v8
+        with:
+          name: wheel-py3.13
+          path: build/dist
+          run-id: ${{ inputs.wheel_run_id || '47419227233' }}
+          github-token: ${{ github.token }}
+
+      - name: Install wheel
+        run: pip install build/dist/*.whl psutil
+
+      - name: Run the loop
+        run: |
+          python .github/ci_loop.py run \
+              --trace \
+              --runs "${{ inputs.runs || '6' }}" \
+              --variants "${{ inputs.variants || 'baseline,blank,blankwait' }}" \
+              --label "macos-15" \
+              --seed "${{ matrix.shard }}" \
+              --out loop-out \
+              --deadline-minutes 120
+
+      - name: Summarize this shard
+        if: always()
+        run: python .github/ci_loop.py report loop-out >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: loop-macos-trace-shard-${{ matrix.shard }}
+          path: loop-out
+          retention-days: 7
+
+  report:
+    needs: loop
+    if: ${{ !cancelled() && needs.loop.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Download results
+        uses: actions/download-artifact@v8
+        with:
+          pattern: loop-macos-trace-*
+          path: loop-all
+
+      - name: Combined table
+        run: python .github/ci_loop.py report loop-all | tee -a "$GITHUB_STEP_SUMMARY"
