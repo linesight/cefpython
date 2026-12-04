@@ -58,6 +58,19 @@ START_BLANK = VARIANT in ("blank", "blankloop")
 BLOCKING_LOOP = VARIANT in ("loop", "blankloop")
 
 
+def slow_ui_thread():
+    """Linux only. Called on the UI thread, after the browser is created and
+    before the page loads. CEFPYTHON_TEST_UI_CORE pins this thread alone to a
+    CPU that busy processes share, CEFPYTHON_TEST_UI_NICE lowers its priority.
+    The renderer processes are not affected."""
+    core = os.environ.get("CEFPYTHON_TEST_UI_CORE")
+    if core:
+        os.sched_setaffinity(0, {int(core)})
+    nice = os.environ.get("CEFPYTHON_TEST_UI_NICE")
+    if nice:
+        os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), int(nice))
+
+
 def run_steps(steps):
     if BLOCKING_LOOP:
         run_steps_in_message_loop(steps)
@@ -250,6 +263,7 @@ class JavascriptBindingsChecks(object):
         first_url = "about:blank" if START_BLANK else server.main_url
         browser = cef.CreateBrowserSync(url=first_url,
                                         window_title="Javascript bindings")
+        slow_ui_thread()
         browser.SetClientHandler(handler)
         bindings = create_bindings(external, True, 1)
         browser.SetJavascriptBindings(bindings)

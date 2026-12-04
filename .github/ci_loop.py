@@ -35,11 +35,12 @@ def short(case):
         "Test_IsolatedTest", "")
 
 
-def run_once(case, variant, timeout, unittests):
+def run_once(case, variant, timeout, unittests, extra_env=None):
     cache = tempfile.mkdtemp(prefix="cefpython_tests_")
     env = dict(os.environ)
     env["CEFPYTHON_TEST_VARIANT"] = variant
     env["CEFPYTHON_TEST_ROOT_CACHE_PATH"] = cache
+    env.update(extra_env or {})
     started = time.monotonic()
     proc = subprocess.Popen([sys.executable, "_test_runner.py", case],
                             cwd=unittests, env=env, stdout=subprocess.PIPE,
@@ -76,6 +77,31 @@ def run_once(case, variant, timeout, unittests):
 
 
 def run(args):
+    """Linux only extras: --ui-core pins the UI thread of each test process
+    to that CPU and starts --burners busy processes on it, --ui-nice lowers
+    the priority of the UI thread."""
+    extra_env = {}
+    burners = []
+    if args.ui_core is not None:
+        extra_env["CEFPYTHON_TEST_UI_CORE"] = str(args.ui_core)
+        for _ in range(args.burners):
+            burners.append(subprocess.Popen(
+                ["taskset", "-c", str(args.ui_core), "sh", "-c",
+                 "while :; do :; done"], start_new_session=True))
+    if args.ui_nice is not None:
+        extra_env["CEFPYTHON_TEST_UI_NICE"] = str(args.ui_nice)
+    try:
+        run_loop(args, extra_env)
+    finally:
+        for burner in burners:
+            try:
+                os.killpg(burner.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            burner.wait()
+
+
+def run_loop(args, extra_env):
     variants = [v for v in args.variants.split(",") if v]
     os.makedirs(os.path.join(args.out, "logs"), exist_ok=True)
     rng = random.Random("%s/%s" % (args.label, args.seed))
@@ -90,9 +116,12 @@ def run(args):
                 results.close()
                 return
             record, text = run_once(case, variant, args.timeout,
-                                    os.path.abspath(UNITTESTS))
+                                    os.path.abspath(UNITTESTS), extra_env)
             record.update(label=args.label, seed=args.seed, variant=variant,
-                          case=short(case), iteration=iteration)
+                          case=short(case), iteration=iteration,
+                          ui_core=args.ui_core, ui_nice=args.ui_nice,
+                          burners=args.burners if args.ui_core is not None
+                          else 0)
             results.write(json.dumps(record) + "\n")
             results.flush()
             if record["failed"] or record["marker"]:
@@ -171,6 +200,9 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--timeout", type=int, default=200)
     p.add_argument("--deadline-minutes", type=float, default=100)
+    p.add_argument("--ui-core", type=int, default=None)
+    p.add_argument("--ui-nice", type=int, default=None)
+    p.add_argument("--burners", type=int, default=0)
     p.set_defaults(func=run)
     p = sub.add_parser("report")
     p.add_argument("dirs", nargs="+")
