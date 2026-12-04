@@ -62,10 +62,16 @@ def run_once(case, variant, timeout, unittests, extra_env=None):
     shutil.rmtree(cache, ignore_errors=True)
     text = out.decode("utf-8", "replace")
     error = ""
+    trace = None
     for line in text.splitlines():
-        if line.startswith("AssertionError") or "Error:" in line[:40]:
+        if not error and (line.startswith("AssertionError")
+                          or "Error:" in line[:40]):
             error = line.strip()[:200]
-            break
+        if line.startswith("TRACE_JSON "):
+            try:
+                trace = json.loads(line[len("TRACE_JSON "):])
+            except ValueError:
+                pass
     return {
         "rc": proc.returncode,
         "hang": hang,
@@ -73,6 +79,7 @@ def run_once(case, variant, timeout, unittests, extra_env=None):
         "marker": MARKER in text,
         "seconds": round(seconds, 1),
         "error": error,
+        "trace": trace,
     }, text
 
 
@@ -90,6 +97,8 @@ def run(args):
                  "while :; do :; done"], start_new_session=True))
     if args.ui_nice is not None:
         extra_env["CEFPYTHON_TEST_UI_NICE"] = str(args.ui_nice)
+    if args.trace:
+        extra_env["CEFPYTHON_TEST_TRACE"] = "1"
     try:
         run_loop(args, extra_env)
     finally:
@@ -203,6 +212,7 @@ def main():
     p.add_argument("--ui-core", type=int, default=None)
     p.add_argument("--ui-nice", type=int, default=None)
     p.add_argument("--burners", type=int, default=0)
+    p.add_argument("--trace", action="store_true")
     p.set_defaults(func=run)
     p = sub.add_parser("report")
     p.add_argument("dirs", nargs="+")

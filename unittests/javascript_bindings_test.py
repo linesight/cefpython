@@ -58,6 +58,34 @@ START_BLANK = VARIANT in ("blank", "blankloop")
 BLOCKING_LOOP = VARIANT in ("loop", "blankloop")
 
 
+TRACE = bool(os.environ.get("CEFPYTHON_TEST_TRACE"))
+
+
+def trace_snapshot(marks, console_messages):
+    """Print one TRACE_JSON line: when the processes of this browser started,
+    next to the page events, all as epoch seconds. See CEFPYTHON_TEST_TRACE."""
+    import json
+    import psutil
+    me = psutil.Process()
+    procs = []
+    for child in me.children(recursive=True):
+        try:
+            kind = next((a[7:] for a in child.cmdline()
+                         if a.startswith("--type=")), "?")
+            procs.append({"type": kind, "pid": child.pid,
+                          "start": child.create_time()})
+        except psutil.Error:
+            pass
+    pages = {}
+    for message in console_messages:
+        words = message.split(" ")
+        if len(words) == 3 and words[0] == "TRACE":
+            pages[words[1]] = float(words[2]) / 1000.0
+    print("TRACE_JSON " + json.dumps({
+        "browser_start": me.create_time(), "marks": marks, "pages": pages,
+        "procs": procs}))
+
+
 def slow_ui_thread():
     """Linux only. Called on the UI thread, after the browser is created and
     before the page loads. CEFPYTHON_TEST_UI_CORE pins this thread alone to a
@@ -144,6 +172,7 @@ PAGE = """
 <h1>{name}</h1>
 {iframe}
 <script>
+console.log("TRACE {name}-script " + (performance.timeOrigin + performance.now()));
 var NAME = "{name}";
 var DOCUMENT = Math.random().toString(36).slice(2);
 function describe() {{
@@ -187,7 +216,9 @@ class PageServer(http.server.ThreadingHTTPServer):
         port = self.server_port
         self.main_url = "http://127.0.0.1:{port}/main".format(port=port)
         self.frame_url = "http://localhost:{port}/frame".format(port=port)
-        iframe = '<iframe src="{url}"></iframe>'.format(url=self.frame_url)
+        iframe = ('<script>console.log("TRACE iframe-tag " + '
+                  '(performance.timeOrigin + performance.now()));</script>'
+                  '<iframe src="{url}"></iframe>'.format(url=self.frame_url))
         self.pages = {
             "/main": PAGE.format(name="main", iframe=iframe),
             "/frame": PAGE.format(name="frame", iframe=""),
@@ -265,20 +296,26 @@ class JavascriptBindingsChecks(object):
         """The steps of the test, a generator of waits, see run_steps()."""
         external = External(self)
         handler = Handler()
+        marks = {}
         first_url = "about:blank" if START_BLANK else server.main_url
+        marks["create"] = time.time()
         browser = cef.CreateBrowserSync(url=first_url,
                                         window_title="Javascript bindings")
+        marks["created"] = time.time()
         slow_ui_thread()
         browser.SetClientHandler(handler)
         bindings = create_bindings(external, True, 1)
         browser.SetJavascriptBindings(bindings)
         if START_BLANK:
+            marks["loadurl"] = time.time()
             browser.LoadUrl(server.main_url)
         subtest_message("cef.CreateBrowserSync() ok")
 
         # 1. Both frames call the "register" binding.
         registered = yield (lambda: external.registered("main", "frame"),
                             TIMEOUT)
+        if TRACE:
+            trace_snapshot(marks, handler.console_messages)
         self.assertTrue(
             registered,
             "Timed out waiting for both frames to call register(),"
