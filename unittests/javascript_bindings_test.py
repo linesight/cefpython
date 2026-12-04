@@ -69,6 +69,11 @@ def slow_ui_thread():
     nice = os.environ.get("CEFPYTHON_TEST_UI_NICE")
     if nice:
         os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), int(nice))
+    if core or nice:
+        tid = threading.get_native_id()
+        print("UI thread {tid}: cpus={cpus} nice={nice}".format(
+            tid=tid, cpus=sorted(os.sched_getaffinity(0)),
+            nice=os.getpriority(os.PRIO_PROCESS, tid)))
 
 
 def run_steps(steps):
