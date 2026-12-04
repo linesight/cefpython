@@ -40,16 +40,17 @@ import sys
 import threading
 import time
 
-import _common
-
 TIMEOUT = 20
 
 # Loop experiment: CEFPYTHON_TEST_VARIANT selects how the test starts its
-# browser and how it waits.
+# browser and how it waits. The steps of the test are a generator that yields
+# (condition, timeout) for each wait and receives whether the condition became
+# true in time. See run_steps().
 #   baseline   MessageLoopWork() polling, the browser starts on the page
 #   blank      the same polling, the browser starts on about:blank and then
 #              loads the page
-#   loop       a blocking cef.MessageLoop() for each wait
+#   loop       one blocking cef.MessageLoop() for the whole test, the steps
+#              advance from tasks on the UI thread
 #   blankloop  both of the above
 VARIANT = os.environ.get("CEFPYTHON_TEST_VARIANT", "baseline")
 assert VARIANT in ("baseline", "blank", "loop", "blankloop"), VARIANT
@@ -57,43 +58,63 @@ START_BLANK = VARIANT in ("blank", "blankloop")
 BLOCKING_LOOP = VARIANT in ("loop", "blankloop")
 
 
-def run_message_loop_until(condition, timeout=_common.MESSAGE_LOOP_TIMEOUT):
-    """Shadows _common.run_message_loop_until()."""
-    if not BLOCKING_LOOP:
-        return _common.run_message_loop_until(condition, timeout)
-    deadline = time.monotonic() + timeout
-    outcome = []
+def run_steps(steps):
+    if BLOCKING_LOOP:
+        run_steps_in_message_loop(steps)
+    else:
+        run_steps_polling(steps)
 
-    def poll():
+
+def run_steps_polling(steps):
+    try:
+        request = next(steps)
+        while True:
+            request = steps.send(run_message_loop_until(*request))
+    except StopIteration:
+        pass
+
+
+def run_steps_in_message_loop(steps):
+    """A single blocking cef.MessageLoop(). The steps advance from tasks
+    on the UI thread. CEF can run its main message loop only once."""
+    errors = []
+
+    def advance(result):
+        try:
+            condition, timeout = steps.send(result)
+        except StopIteration:
+            cef.QuitMessageLoop()
+            return
+        except BaseException as exc:
+            errors.append(exc)
+            cef.QuitMessageLoop()
+            return
+        wait(condition, time.monotonic() + timeout)
+
+    def wait(condition, deadline):
         try:
             done = condition()
         except BaseException as exc:
-            outcome.append(exc)
+            errors.append(exc)
+            cef.QuitMessageLoop()
+            return
+        if done:
+            cef.PostTask(cef.TID_UI, advance, True)
+        elif time.monotonic() >= deadline:
+            cef.PostTask(cef.TID_UI, advance, False)
         else:
-            if done:
-                outcome.append(True)
-            elif time.monotonic() >= deadline:
-                outcome.append(False)
-            else:
-                cef.PostDelayedTask(cef.TID_UI, 10, poll)
-                return
-        cef.QuitMessageLoop()
+            cef.PostDelayedTask(cef.TID_UI, 10, wait, condition, deadline)
 
-    cef.PostTask(cef.TID_UI, poll)
+    # The test runs up to its first wait here, outside of the loop.
+    try:
+        condition, timeout = next(steps)
+    except StopIteration:
+        return
+    cef.PostTask(cef.TID_UI, wait, condition, time.monotonic() + timeout)
     cef.MessageLoop()
-    if not outcome:
-        return False
-    if isinstance(outcome[0], BaseException):
-        raise outcome[0]
-    return outcome[0]
+    if errors:
+        raise errors[0]
 
-
-def do_message_loop_work(work_loops):
-    """Shadows _common.do_message_loop_work()."""
-    if not BLOCKING_LOOP:
-        _common.do_message_loop_work(work_loops)
-    else:
-        run_message_loop_until(lambda: False, work_loops * 0.01)
 
 # Each document logs the bindings that its first script sees, and again a
 # bit later, with a random id of the document. It waits for the bindings,
@@ -217,6 +238,13 @@ class JavascriptBindingsChecks(object):
         self.addCleanup(shutdown_cef)
         subtest_message("cef.Initialize() ok")
 
+        run_steps(self._steps(server))
+        shutdown_cef()
+        subtest_message("cef.Shutdown() ok")
+        show_test_summary(__file__)
+
+    def _steps(self, server):
+        """The steps of the test, a generator of waits, see run_steps()."""
         external = External(self)
         handler = Handler()
         first_url = "about:blank" if START_BLANK else server.main_url
@@ -230,9 +258,10 @@ class JavascriptBindingsChecks(object):
         subtest_message("cef.CreateBrowserSync() ok")
 
         # 1. Both frames call the "register" binding.
+        registered = yield (lambda: external.registered("main", "frame"),
+                            TIMEOUT)
         self.assertTrue(
-            run_message_loop_until(
-                lambda: external.registered("main", "frame"), TIMEOUT),
+            registered,
             "Timed out waiting for both frames to call register(),"
             " registered: {registered}, load errors: {errors}".format(
                 registered=external.registrations,
@@ -253,16 +282,17 @@ class JavascriptBindingsChecks(object):
             self.assertNotEqual(
                 main_callback.GetId(), frame_callback.GetId(),
                 "The iframe does not share the main frame's renderer process")
-        self.assertEqual(external.call(["main", "frame"], "value"),
-                         [("frame", "bound_value=1"),
-                          ("main", "bound_value=1")])
+        reports = yield from external.call(["main", "frame"], "value")
+        self.assertEqual(reports, [("frame", "bound_value=1"),
+                                   ("main", "bound_value=1")])
         subtest_message("bindings in the cross-site iframe ok")
 
         # 2. Each callback runs in its own frame: a call to one frame's
         # callback is answered by that frame.
         for name in ("main", "frame"):
             token = name + " token"
-            self.assertEqual(external.call([name], token), [(name, token)])
+            reports = yield from external.call([name], token)
+            self.assertEqual(reports, [(name, token)])
         subtest_message("JavascriptCallback.Call() in the cross-site"
                         " iframe ok")
 
@@ -270,23 +300,24 @@ class JavascriptBindingsChecks(object):
         # bindings, through the same frame.
         bindings.SetProperty("bound_value", 2)
         bindings.Rebind()
-        self.assertEqual(external.call(["main", "frame"], "value"),
-                         [("frame", "bound_value=2"),
-                          ("main", "bound_value=2")])
+        reports = yield from external.call(["main", "frame"], "value")
+        self.assertEqual(reports, [("frame", "bound_value=2"),
+                                   ("main", "bound_value=2")])
         subtest_message("Rebind() in the cross-site iframe ok")
 
         # 4. Bindings only for the main frame. Then a new document in the
         # iframe, which gets no bindings.
         browser.SetJavascriptBindings(create_bindings(external, False, 3))
-        self.assertEqual(external.call(["main"], "value"),
-                         [("main", "bound_value=3")])
-        old_document = external.call(["frame"], "document")[0][1]
+        reports = yield from external.call(["main"], "value")
+        self.assertEqual(reports, [("main", "bound_value=3")])
+        reports = yield from external.call(["frame"], "document")
+        old_document = reports[0][1]
         external.callbacks["frame"].Call("reload", external.report)
         del frame_callback
+        reloaded = yield (lambda: handler._new_document("frame", old_document),
+                          TIMEOUT)
         self.assertTrue(
-            run_message_loop_until(
-                lambda: handler._new_document("frame", old_document),
-                TIMEOUT),
+            reloaded,
             "Timed out waiting for the reloaded iframe, console: "
             + str(handler.console_messages))
         new_document = handler._new_document("frame", old_document)
@@ -300,15 +331,15 @@ class JavascriptBindingsChecks(object):
         # gets them without a new document.
         external.registrations = []
         browser.SetJavascriptBindings(create_bindings(external, True, 4))
+        registered = yield (lambda: external.registered("frame"), TIMEOUT)
         self.assertTrue(
-            run_message_loop_until(lambda: external.registered("frame"),
-                                   TIMEOUT),
+            registered,
             "Timed out waiting for the loaded iframe to get the bindings")
-        self.assertEqual(external.call(["main", "frame"], "value"),
-                         [("frame", "bound_value=4"),
-                          ("main", "bound_value=4")])
-        self.assertEqual(external.call(["frame"], "document"),
-                         [("frame", new_document)])
+        reports = yield from external.call(["main", "frame"], "value")
+        self.assertEqual(reports, [("frame", "bound_value=4"),
+                                   ("main", "bound_value=4")])
+        reports = yield from external.call(["frame"], "document")
+        self.assertEqual(reports, [("frame", new_document)])
         subtest_message("SetJavascriptBindings() in a loaded cross-site"
                         " iframe ok")
 
@@ -316,10 +347,7 @@ class JavascriptBindingsChecks(object):
         external.callbacks.clear()
         browser.CloseBrowser(True)
         del browser
-        do_message_loop_work(25)
-        shutdown_cef()
-        subtest_message("cef.Shutdown() ok")
-        show_test_summary(__file__)
+        yield (lambda: False, 0.25)
 
 
 class JavascriptBindingsDefaultTest_IsolatedTest(JavascriptBindingsChecks,
@@ -356,20 +384,20 @@ class External(object):
         return all(name in self.registrations for name in names)
 
     def call(self, names, command):
-        """Call the callbacks of the frames and return the sorted
-        reports."""
+        """A generator of waits, see run_steps(): call the callbacks of
+        the frames and return the sorted reports."""
         self.reports = []
         for name in names:
             self.callbacks[name].Call(command, self.report)
+        reported = yield (lambda: len(self.reports) >= len(names), TIMEOUT)
         self.test_case.assertTrue(
-            run_message_loop_until(lambda: len(self.reports) >= len(names),
-                                   TIMEOUT),
+            reported,
             "Timed out waiting for the reports of {names} to {command},"
             " reports: {reports}".format(names=names, command=command,
                                          reports=self.reports))
         # A callback called in the wrong process would report a second time
         # after the first reports.
-        do_message_loop_work(25)
+        yield (lambda: False, 0.25)
         return sorted(self.reports)
 
     def report(self, name, result):
