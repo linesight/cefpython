@@ -3,6 +3,7 @@ name: Loop test Linux
 on:
   push:
     branches: ["ci-loop-experiment"]
+    paths: [".github/workflows/ci-loop-linux.yml"]
   workflow_dispatch:
     inputs:
       runs:
