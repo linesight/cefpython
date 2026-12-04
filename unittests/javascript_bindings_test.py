@@ -118,6 +118,17 @@ def trace_snapshot(marks, console_messages):
                                  for s, d in longest]}}))
 
 
+def with_extra_switches(switches):
+    """CEFPYTHON_TEST_EXTRA_SWITCHES adds command line switches to the test:
+    name[=value] items separated by ';'."""
+    merged = dict(switches)
+    for item in os.environ.get("CEFPYTHON_TEST_EXTRA_SWITCHES", "").split(";"):
+        if item:
+            name, _, value = item.partition("=")
+            merged[name] = value
+    return merged
+
+
 def slow_ui_thread():
     """Linux only. Called on the UI thread, after the browser is created and
     before the page loads. CEFPYTHON_TEST_UI_CORE pins this thread alone to a
@@ -291,7 +302,8 @@ class JavascriptBindingsChecks(object):
         print("")
         print("CEF Python {ver}".format(ver=cef.__version__))
         print("Python {ver}".format(ver=sys.version[:6]))
-        print("Switches: {switches}".format(switches=self.SWITCHES))
+        switches = with_extra_switches(self.SWITCHES)
+        print("Switches: {switches}".format(switches=switches))
         print("Variant: {variant}".format(variant=VARIANT))
 
         server = PageServer()
@@ -306,7 +318,7 @@ class JavascriptBindingsChecks(object):
             "log_file": "",
             "root_cache_path": ROOT_CACHE_PATH,
         }
-        cef.Initialize(settings, switches=self.SWITCHES)
+        cef.Initialize(settings, switches=switches)
 
         cef_active = True
 

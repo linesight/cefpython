@@ -99,6 +99,8 @@ def run(args):
         extra_env["CEFPYTHON_TEST_UI_NICE"] = str(args.ui_nice)
     if args.trace:
         extra_env["CEFPYTHON_TEST_TRACE"] = "1"
+    if args.switches:
+        extra_env["CEFPYTHON_TEST_EXTRA_SWITCHES"] = args.switches
     try:
         run_loop(args, extra_env)
     finally:
@@ -213,6 +215,7 @@ def main():
     p.add_argument("--ui-nice", type=int, default=None)
     p.add_argument("--burners", type=int, default=0)
     p.add_argument("--trace", action="store_true")
+    p.add_argument("--switches", default="")
     p.set_defaults(func=run)
     p = sub.add_parser("report")
     p.add_argument("dirs", nargs="+")
