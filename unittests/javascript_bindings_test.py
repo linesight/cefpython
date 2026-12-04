@@ -70,10 +70,14 @@ def trace_snapshot(marks, console_messages):
     procs = []
     for child in me.children(recursive=True):
         try:
-            kind = next((a[7:] for a in child.cmdline()
-                         if a.startswith("--type=")), "?")
+            cmd = child.cmdline()
+            kind = next((a[7:] for a in cmd if a.startswith("--type=")), "?")
+            client_id = next((a.split("=", 1)[1] for a in cmd
+                              if a.startswith("--renderer-client-id=")), None)
             procs.append({"type": kind, "pid": child.pid,
-                          "start": child.create_time()})
+                          "start": child.create_time(),
+                          "client_id": client_id,
+                          "ppid": child.ppid()})
         except psutil.Error:
             pass
     pages = {}
