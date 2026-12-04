@@ -53,8 +53,10 @@ TIMEOUT = 20
 #              advance from tasks on the UI thread
 #   blankloop  both of the above
 VARIANT = os.environ.get("CEFPYTHON_TEST_VARIANT", "baseline")
-assert VARIANT in ("baseline", "blank", "loop", "blankloop"), VARIANT
-START_BLANK = VARIANT in ("blank", "blankloop")
+assert VARIANT in ("baseline", "blank", "blankwait", "loop",
+                   "blankloop"), VARIANT
+START_BLANK = VARIANT in ("blank", "blankwait", "blankloop")
+WAIT_BLANK = VARIANT == "blankwait"  # load the page after about:blank loaded
 BLOCKING_LOOP = VARIANT in ("loop", "blankloop")
 
 
@@ -336,6 +338,11 @@ class JavascriptBindingsChecks(object):
         browser.SetClientHandler(handler)
         bindings = create_bindings(external, True, 1)
         browser.SetJavascriptBindings(bindings)
+        if WAIT_BLANK:
+            blank_loaded = yield (lambda: handler.blank_loaded, TIMEOUT)
+            self.assertTrue(blank_loaded,
+                            "Timed out waiting for about:blank to load")
+            marks["blank_loaded"] = time.time()
         if START_BLANK:
             marks["loadurl"] = time.time()
             browser.LoadUrl(server.main_url)
@@ -494,6 +501,11 @@ class Handler(object):
     def __init__(self):
         self.load_errors = []
         self.console_messages = []
+        self.blank_loaded = False
+
+    def OnLoadEnd(self, frame, http_code, **_):
+        if frame.IsMain() and frame.GetUrl() == "about:blank":
+            self.blank_loaded = True
 
     def OnLoadError(self, frame, error_code, failed_url, **_):
         self.load_errors.append((failed_url, error_code))
