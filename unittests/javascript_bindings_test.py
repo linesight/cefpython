@@ -54,13 +54,18 @@ TIMEOUT = 20
 #   blankloop  both of the above
 #   late<N>    as baseline, but the page adds its iframe N ms after its script
 #              started, from a timer
+#   posted     as baseline, but the browser is created by a task that the
+#              first MessageLoopWork() call runs, not before any loop work
+#   postedloop the same, with the task run inside a blocking cef.MessageLoop()
 VARIANT = os.environ.get("CEFPYTHON_TEST_VARIANT", "baseline")
-assert (VARIANT in ("baseline", "blank", "blankwait", "loop", "blankloop")
+assert (VARIANT in ("baseline", "blank", "blankwait", "loop", "blankloop",
+                    "posted", "postedloop")
         or (VARIANT.startswith("late") and VARIANT[4:].isdigit())), VARIANT
 IFRAME_DELAY_MS = int(VARIANT[4:]) if VARIANT.startswith("late") else 0
 START_BLANK = VARIANT in ("blank", "blankwait", "blankloop")
 WAIT_BLANK = VARIANT == "blankwait"  # load the page after about:blank loaded
-BLOCKING_LOOP = VARIANT in ("loop", "blankloop")
+BLOCKING_LOOP = VARIANT in ("loop", "blankloop", "postedloop")
+POST_CREATE = VARIANT in ("posted", "postedloop")
 
 
 TRACE = bool(os.environ.get("CEFPYTHON_TEST_TRACE"))
@@ -391,14 +396,38 @@ class JavascriptBindingsChecks(object):
         handler = Handler()
         marks = {}
         first_url = "about:blank" if START_BLANK else server.main_url
-        marks["create"] = time.time()
-        browser = cef.CreateBrowserSync(url=first_url,
-                                        window_title="Javascript bindings")
-        marks["created"] = time.time()
-        slow_ui_thread()
-        browser.SetClientHandler(handler)
         bindings = create_bindings(external, True, 1)
-        browser.SetJavascriptBindings(bindings)
+
+        def create():
+            marks["create"] = time.time()
+            new_browser = cef.CreateBrowserSync(
+                url=first_url, window_title="Javascript bindings")
+            marks["created"] = time.time()
+            slow_ui_thread()
+            new_browser.SetClientHandler(handler)
+            new_browser.SetJavascriptBindings(bindings)
+            return new_browser
+
+        if POST_CREATE:
+            created = []
+
+            def create_task():
+                marks["task"] = time.time()
+                try:
+                    created.append(create())
+                except BaseException as exc:
+                    created.append(exc)
+
+            marks["post"] = time.time()
+            cef.PostTask(cef.TID_UI, create_task)
+            ran = yield (lambda: bool(created), TIMEOUT)
+            self.assertTrue(ran, "Timed out waiting for the task that"
+                                 " creates the browser")
+            if isinstance(created[0], BaseException):
+                raise created[0]
+            browser = created[0]
+        else:
+            browser = create()
         if WAIT_BLANK:
             blank_loaded = yield (lambda: handler.blank_loaded, TIMEOUT)
             self.assertTrue(blank_loaded,
