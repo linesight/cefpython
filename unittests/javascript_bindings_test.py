@@ -57,10 +57,12 @@ TIMEOUT = 20
 #   posted     as baseline, but the browser is created by a task that the
 #              first MessageLoopWork() call runs, not before any loop work
 #   postedloop the same, with the task run inside a blocking cef.MessageLoop()
+#   nospare    as baseline, with Chromium's spare renderer process disabled
 VARIANT = os.environ.get("CEFPYTHON_TEST_VARIANT", "baseline")
 assert (VARIANT in ("baseline", "blank", "blankwait", "loop", "blankloop",
-                    "posted", "postedloop")
+                    "posted", "postedloop", "nospare")
         or (VARIANT.startswith("late") and VARIANT[4:].isdigit())), VARIANT
+NO_SPARE = VARIANT == "nospare"
 IFRAME_DELAY_MS = int(VARIANT[4:]) if VARIANT.startswith("late") else 0
 START_BLANK = VARIANT in ("blank", "blankwait", "blankloop")
 WAIT_BLANK = VARIANT == "blankwait"  # load the page after about:blank loaded
@@ -165,9 +167,14 @@ def with_extra_switches(switches):
     """CEFPYTHON_TEST_EXTRA_SWITCHES adds command line switches to the test:
     name[=value] items separated by ';'."""
     merged = dict(switches)
-    for item in os.environ.get("CEFPYTHON_TEST_EXTRA_SWITCHES", "").split(";"):
+    items = os.environ.get("CEFPYTHON_TEST_EXTRA_SWITCHES", "").split(";")
+    if NO_SPARE:
+        items.append("disable-features=SpareRendererForSitePerProcess")
+    for item in items:
         if item:
             name, _, value = item.partition("=")
+            if name == "disable-features" and merged.get(name):
+                value = merged[name] + "," + value
             merged[name] = value
     return merged
 
