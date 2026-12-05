@@ -52,9 +52,12 @@ TIMEOUT = 20
 #   loop       one blocking cef.MessageLoop() for the whole test, the steps
 #              advance from tasks on the UI thread
 #   blankloop  both of the above
+#   late<N>    as baseline, but the page adds its iframe N ms after its script
+#              started, from a timer
 VARIANT = os.environ.get("CEFPYTHON_TEST_VARIANT", "baseline")
-assert VARIANT in ("baseline", "blank", "blankwait", "loop",
-                   "blankloop"), VARIANT
+assert (VARIANT in ("baseline", "blank", "blankwait", "loop", "blankloop")
+        or (VARIANT.startswith("late") and VARIANT[4:].isdigit())), VARIANT
+IFRAME_DELAY_MS = int(VARIANT[4:]) if VARIANT.startswith("late") else 0
 START_BLANK = VARIANT in ("blank", "blankwait", "blankloop")
 WAIT_BLANK = VARIANT == "blankwait"  # load the page after about:blank loaded
 BLOCKING_LOOP = VARIANT in ("loop", "blankloop")
@@ -259,9 +262,18 @@ class PageServer(http.server.ThreadingHTTPServer):
         port = self.server_port
         self.main_url = "http://127.0.0.1:{port}/main".format(port=port)
         self.frame_url = "http://localhost:{port}/frame".format(port=port)
-        iframe = ('<script>console.log("TRACE iframe-tag " + '
-                  '(performance.timeOrigin + performance.now()));</script>'
-                  '<iframe src="{url}"></iframe>'.format(url=self.frame_url))
+        if IFRAME_DELAY_MS:
+            iframe = ('<script>setTimeout(function () {{'
+                      ' console.log("TRACE iframe-tag " + '
+                      '(performance.timeOrigin + performance.now()));'
+                      ' var f = document.createElement("iframe");'
+                      ' f.src = "{url}"; document.body.appendChild(f);'
+                      ' }}, {delay});</script>'
+                      .format(url=self.frame_url, delay=IFRAME_DELAY_MS))
+        else:
+            iframe = ('<script>console.log("TRACE iframe-tag " + '
+                      '(performance.timeOrigin + performance.now()));</script>'
+                      '<iframe src="{url}"></iframe>'.format(url=self.frame_url))
         self.pages = {
             "/main": PAGE.format(name="main", iframe=iframe),
             "/frame": PAGE.format(name="frame", iframe=""),
