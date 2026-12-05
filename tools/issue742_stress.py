@@ -1,12 +1,16 @@
 """Compare the two Issue #742 suites on the same Windows runner and wheel."""
 
 import argparse
+import ctypes
+from ctypes import wintypes
 from collections import Counter
 from contextlib import ExitStack
 from io import BytesIO
 import json
 import os
+import runpy
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,7 +18,7 @@ import time
 from zipfile import ZipFile
 
 TIMEOUT_PREFIX = "ISSUE742_TIMEOUT_STATE "
-PASS = "[_test_runner.py] OK all unit tests succeeded"
+PASS = "OK"
 RESIZE_CONFIRMATIONS = (
     "OnAutoResize reported the initial content size",
     "OnAutoResize reported the changed content size",
@@ -63,9 +67,12 @@ def prepare_tests(ref, directory, variant):
 
 
 def classify(exit_code, output, variant):
-    if exit_code == 0 and PASS in output:
-        if variant == "split" and not all(check in output for check in RESIZE_CONFIRMATIONS):
-            return "resize test did not run", None
+    if exit_code == 0 and PASS in output.splitlines():
+        if variant == "resize":
+            if not all(check in output for check in RESIZE_CONFIRMATIONS):
+                return "resize test did not run", None
+        elif "sub-tests in main_test.py" not in output:
+            return "main test did not run", None
         return "pass", None
     for line in output.splitlines():
         if line.startswith(TIMEOUT_PREFIX):
@@ -79,36 +86,107 @@ def classify(exit_code, output, variant):
                 return "resize-only timeout without callbacks", state
             return "other main_test timeout", state
     if exit_code == "timeout":
-        return "outer suite timeout", None
-    return "other suite failure", None
+        return "test process timeout", None
+    return "other test failure", None
+
+
+def launch_suite(runner, testcase, exit_marker):
+    sys.path.insert(0, str(runner.parent))
+    sys.argv = [str(runner), testcase]
+    try:
+        runpy.run_path(str(runner), run_name="__main__")
+    except SystemExit as exc:
+        status = exc.code or 0
+    else:
+        status = 0
+    sys.stdout.flush()
+    sys.stderr.flush()
+    staging = exit_marker.with_suffix(".tmp")
+    staging.write_text(str(status), encoding="ascii")
+    staging.replace(exit_marker)
+    return status
+
+
+class WindowsJob:
+    def __enter__(self):
+        self.api = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.api.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
+        self.api.CreateJobObjectW.restype = wintypes.HANDLE
+        self.api.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        self.api.AssignProcessToJobObject.restype = wintypes.BOOL
+        self.api.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+        self.api.TerminateJobObject.restype = wintypes.BOOL
+        self.api.CloseHandle.argtypes = (wintypes.HANDLE,)
+        self.api.CloseHandle.restype = wintypes.BOOL
+        self.handle = self.api.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return self
+
+    def attach(self, process):
+        if not self.api.AssignProcessToJobObject(self.handle, int(process._handle)):
+            error = ctypes.get_last_error()
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+                raise ctypes.WinError(error)
+
+    def __exit__(self, exc_type, exc_value, exc_traceback):
+        self.api.TerminateJobObject(self.handle, 1)
+        self.api.CloseHandle(self.handle)
+
+
+def wait_for_suite(process, exit_marker):
+    deadline = time.monotonic() + 95
+    status = None
+    while time.monotonic() < deadline:
+        code = process.poll()
+        if code is not None:
+            return code, status, False
+        if status is None and exit_marker.exists():
+            status = int(exit_marker.read_text(encoding="ascii"))
+            deadline = time.monotonic() + 12
+        time.sleep(0.25)
+    return "timeout", status, status is not None
 
 
 def run_suite(directory, log_file, variant):
+    profile = tempfile.mkdtemp(prefix="cef742-profile-")
+    try:
+        return run_with_profile(directory, log_file, variant, profile)
+    finally:
+        shutil.rmtree(profile, ignore_errors=True)
+
+
+def run_with_profile(directory, log_file, variant, profile):
     started = time.monotonic()
-    with log_file.open("wb") as output:
+    exit_marker = log_file.with_suffix(".status")
+    cases = {"main": "main_test.MainTest_IsolatedTest.test_main",
+             "resize": "autoresize_test.AutoResizeTest_IsolatedTest.test_content_resize"}
+    testcase = cases["resize" if variant == "resize" else "main"]
+    env = {**os.environ, "CEFPYTHON_TEST_ROOT_CACHE_PATH": profile}
+    with WindowsJob() as job, log_file.open("wb") as output:
         process = subprocess.Popen(
-            [sys.executable, "-u", str(directory / "unittests" / "_test_runner.py")],
-            cwd=directory, stdout=output, stderr=subprocess.STDOUT,
+            [sys.executable, "-u", str(Path(__file__).resolve()),
+             "--suite-child", str(directory / "unittests" / "_test_runner.py"),
+             "--testcase", testcase, "--exit-marker", str(exit_marker)],
+            cwd=directory, stdout=output, stderr=subprocess.STDOUT, env=env,
         )
-        try:
-            exit_code = process.wait(timeout=180)
-        except subprocess.TimeoutExpired:
-            exit_code = "timeout"
-        finally:
-            if process.poll() is None:
-                try:
-                    subprocess.run(["taskkill", "/pid", str(process.pid), "/t", "/f"],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   timeout=15, check=False)
-                finally:
-                    if process.poll() is None:
-                        process.kill()
-                    process.wait()
+        job.attach(process)
+        exit_code, reported_code, exit_timeout = wait_for_suite(process, exit_marker)
+    if process.poll() is None:
+        process.kill()
+        process.wait()
     output = log_file.read_text(encoding="utf-8", errors="replace")
-    result, state = classify(exit_code, output, variant)
+    checks_code = reported_code if exit_timeout else exit_code
+    result, state = classify(checks_code, output, variant)
+    if exit_timeout and result == "pass":
+        result = "post-suite exit timeout"
     if result != "pass":
-        print("\n".join(output.splitlines()[-38:]), flush=True)
+        print("\n".join(output.splitlines()[-28:]), flush=True)
     return {"result": result, "exit_code": exit_code, "state": state,
+            "main_completed": "sub-tests in main_test.py" in output,
+            "resize_completed": all(check in output for check in RESIZE_CONFIRMATIONS),
             "seconds": round(time.monotonic() - started, 2)}
 
 
@@ -123,7 +201,7 @@ def stress(args):
     rows = []
     print(f"Python {sys.version.split()[0]}, {os.cpu_count()} CPUs, 8 load workers", flush=True)
     with ExitStack() as stack:
-        temp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="cef742-")))
+        temp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="cef742-", ignore_cleanup_errors=True)))
         directories = {variant: temp / variant for variant in ("baseline", "split")}
         for variant, ref in (("baseline", args.baseline), ("split", args.split)):
             prepare_tests(ref, directories[variant], variant)
@@ -133,42 +211,47 @@ def stress(args):
             stack.callback(stop_worker, worker)
         for pair in range(1, args.pairs + 1):
             order = ("baseline", "split") if (pair + args.shard) % 2 else ("split", "baseline")
-            for variant in order:
+            for variant in (*order, "resize"):
                 log = results / f"{pair:02d}-{variant}.log"
-                row = run_suite(directories[variant], log, variant)
+                directory = directories["baseline" if variant == "baseline" else "split"]
+                row = run_suite(directory, log, variant)
                 row.update(pair=pair, variant=variant, shard=args.shard, python=sys.version.split()[0])
                 rows.append(row)
                 (results / "results.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
                 print(f"Pair {pair:02d}/{args.pairs} {variant}: {row['result']} "
                       f"({row['seconds']}s, exit {row['exit_code']})", flush=True)
-    return int(any(row["variant"] == "split" and row["result"] != "pass" for row in rows))
+    return int(any(row["variant"] != "baseline" and row["result"] != "pass" for row in rows))
 
 
 def report(root):
     files = sorted(root.glob("*/results.json"))
     rows = [row for path in files for row in json.loads(path.read_text(encoding="utf-8"))]
     summary = ["### Issue #742 paired Windows stress", "",
-               "| Variant | Full suites | Passed | Resize-only timeouts | Other failures |",
-               "| --- | ---: | ---: | ---: | ---: |"]
+               "| Variant | Tests run | Passed | Resize-only timeouts | Exit hangs after passing | Other failures |",
+               "| --- | ---: | ---: | ---: | ---: | ---: |"]
     failed = {}
-    for variant in ("baseline", "split"):
+    for variant in ("baseline", "split", "resize"):
         counts = Counter(row["result"] for row in rows if row["variant"] == variant)
         suites = counts.total()
         resize = sum(count for name, count in counts.items() if name.startswith("resize-only"))
         failed[variant] = suites - counts["pass"]
         summary.append(f"| {variant} | {suites} | {counts['pass']} | {resize} | "
-                       f"{failed[variant] - resize} |")
+                       f"{counts['post-suite exit timeout']} | "
+                       f"{failed[variant] - resize - counts['post-suite exit timeout']} |")
         print(variant, dict(counts))
     summary.extend(("", f"Received results from {len(files)} of 12 Windows jobs."))
     text = "\n".join(summary) + "\n"
     print(text)
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
         output.write(text)
-    return int(len(files) != 12 or len(rows) != 240 or failed["split"] != 0)
+    return int(len(files) != 12 or len(rows) != 360 or failed["split"] or failed["resize"])
 
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--suite-child", type=Path)
+    parser.add_argument("--testcase")
+    parser.add_argument("--exit-marker", type=Path)
     parser.add_argument("--report", type=Path)
     parser.add_argument("--results", type=Path)
     parser.add_argument("--baseline")
@@ -176,6 +259,8 @@ def main():
     parser.add_argument("--pairs", type=int, default=10)
     parser.add_argument("--shard", type=int)
     args = parser.parse_args()
+    if args.suite_child:
+        return launch_suite(args.suite_child, args.testcase, args.exit_marker)
     return report(args.report) if args.report else stress(args)
 
 
