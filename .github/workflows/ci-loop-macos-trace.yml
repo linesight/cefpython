@@ -16,11 +16,11 @@ on:
       runs:
         description: "Iterations per shard (each runs every variant and both cases)"
         type: string
-        default: "6"
+        default: "84"
       variants:
         description: "Comma separated test variants"
         type: string
-        default: "baseline,blank,posted,postedloop"
+        default: "baseline,blankwait"
       nospare:
         description: "Also run baseline and blank without spare renderers"
         type: boolean
@@ -33,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -54,30 +54,16 @@ jobs:
       - name: Install wheel
         run: pip install build/dist/*.whl psutil
 
-      - name: Time reverse lookups of the loopback addresses
-        run: |
-          python - <<'EOF'
-          import socket, time
-          for name in ("127.0.0.1", "localhost", "::1", "127.0.0.1"):
-              started = time.monotonic()
-              try:
-                  result = socket.getfqdn(name)
-              except Exception as exc:
-                  result = repr(exc)
-              print("getfqdn(%r) = %r in %.2f s"
-                    % (name, result, time.monotonic() - started))
-          EOF
-
       - name: Run the loop
         run: |
           python .github/ci_loop.py run \
               --trace \
-              --runs "${{ inputs.runs || '6' }}" \
-              --variants "${{ inputs.variants || 'baseline,blank,posted,postedloop' }}" \
+              --runs "${{ inputs.runs || '84' }}" \
+              --variants "${{ inputs.variants || 'baseline,blankwait' }}" \
               --label "macos-15" \
               --seed "${{ matrix.shard }}" \
               --out loop-out \
-              --deadline-minutes 70
+              --deadline-minutes 100
 
       - name: Run the loop without spare renderers
         if: ${{ inputs.nospare }}

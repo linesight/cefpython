@@ -36,6 +36,7 @@ from cefpython3 import cefpython as cef
 
 import http.server
 import os
+import socketserver
 import sys
 import threading
 import time
@@ -303,6 +304,13 @@ start();
 
 class PageServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
+
+    def server_bind(self):
+        # HTTPServer.server_bind() sets server_name with socket.getfqdn(), a
+        # reverse lookup of the address. On the GitHub Actions macOS runners
+        # that lookup takes about 35 seconds. Only CGI uses server_name.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def __init__(self):
         super(PageServer, self).__init__(("127.0.0.1", 0), PageHandler)
