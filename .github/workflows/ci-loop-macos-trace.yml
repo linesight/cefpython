@@ -20,7 +20,11 @@ on:
       variants:
         description: "Comma separated test variants"
         type: string
-        default: "baseline,late300,late600"
+        default: "baseline,posted,postedloop"
+      nospare:
+        description: "Also run baseline and blank without spare renderers"
+        type: boolean
+        default: false
 
 jobs:
   loop:
@@ -50,18 +54,33 @@ jobs:
       - name: Install wheel
         run: pip install build/dist/*.whl psutil
 
+      - name: Time reverse lookups of the loopback addresses
+        run: |
+          python - <<'EOF'
+          import socket, time
+          for name in ("127.0.0.1", "localhost", "::1", "127.0.0.1"):
+              started = time.monotonic()
+              try:
+                  result = socket.getfqdn(name)
+              except Exception as exc:
+                  result = repr(exc)
+              print("getfqdn(%r) = %r in %.2f s"
+                    % (name, result, time.monotonic() - started))
+          EOF
+
       - name: Run the loop
         run: |
           python .github/ci_loop.py run \
               --trace \
               --runs "${{ inputs.runs || '6' }}" \
-              --variants "${{ inputs.variants || 'baseline,late300,late600' }}" \
+              --variants "${{ inputs.variants || 'baseline,posted,postedloop' }}" \
               --label "macos-15" \
               --seed "${{ matrix.shard }}" \
               --out loop-out \
               --deadline-minutes 70
 
       - name: Run the loop without spare renderers
+        if: ${{ inputs.nospare }}
         run: |
           python .github/ci_loop.py run \
               --trace \
