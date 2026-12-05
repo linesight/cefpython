@@ -20,7 +20,7 @@ on:
       variants:
         description: "Comma separated test variants"
         type: string
-        default: "baseline,blankwait"
+        default: "baseline,nospare"
       nospare:
         description: "Also run baseline and blank without spare renderers"
         type: boolean
@@ -59,7 +59,7 @@ jobs:
           python .github/ci_loop.py run \
               --trace \
               --runs "${{ inputs.runs || '84' }}" \
-              --variants "${{ inputs.variants || 'baseline,blankwait' }}" \
+              --variants "${{ inputs.variants || 'baseline,nospare' }}" \
               --label "macos-15" \
               --seed "${{ matrix.shard }}" \
               --out loop-out \
