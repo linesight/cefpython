@@ -90,7 +90,7 @@ def wait_polling(condition, timeout):
         time.sleep(0.01)
 
 
-def trace_snapshot(marks, console_messages):
+def trace_snapshot(marks, console_messages, frames=None):
     """Print one TRACE_JSON line: when the processes of this browser started,
     next to the page events, all as epoch seconds. See CEFPYTHON_TEST_TRACE."""
     import json
@@ -120,7 +120,7 @@ def trace_snapshot(marks, console_messages):
     longest = sorted(calls, key=lambda c: -c[1])[:6]
     print("TRACE_JSON " + json.dumps({
         "browser_start": me.create_time(), "marks": marks, "pages": pages,
-        "procs": procs,
+        "procs": procs, "frames": frames or {},
         "ui_calls": {"n": len(calls),
                      "longest": [[round(s, 4), round(d, 4)]
                                  for s, d in longest]}}))
@@ -451,7 +451,10 @@ class JavascriptBindingsChecks(object):
         registered = yield (lambda: external.registered("main", "frame"),
                             TIMEOUT)
         if TRACE:
-            trace_snapshot(marks, handler.console_messages)
+            # CEF frame identifiers, "<renderer client id>-<token>"
+            trace_snapshot(marks, handler.console_messages, {
+                name: callback.GetFrame().GetIdentifier()
+                for name, callback in external.callbacks.items()})
         self.assertTrue(
             registered,
             "Timed out waiting for both frames to call register(),"
