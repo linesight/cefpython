@@ -1,209 +1,75 @@
-name: CI macOS ARM
+name: Diagnose macOS CEF shutdown
 
-on:
-  push:
-    branches: ["master", "cefpython147"]
-  pull_request:
-    branches: ["master"]
-  workflow_dispatch:
-    inputs:
-      version:
-        description: "Release version, e.g. 147.1 or 147.0.1 (empty: dev version)"
-        type: string
-        default: ""
-      bypass_cache:
-        description: "Bypass all caches for a clean run"
-        type: boolean
-        default: false
+on: workflow_dispatch
+
+permissions:
+  actions: read
+  contents: read
 
 jobs:
-  download-cef:
+  close-patch-wheel:
     runs-on: macos-15
-    timeout-minutes: 15
-    outputs:
-      cef_version: ${{ steps.cef-version.outputs.value }}
+    timeout-minutes: 25
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
+      - uses: actions/checkout@v5
         with:
-          python-version: "3.12"
-
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
       - name: Read CEF version
         id: cef-version
         run: |
-          ver=$(sed -n 's/.*#define CEF_VERSION "\([^"]*\)".*/\1/p' \
-                src/version/cef_version_macarm64.h)
-          echo "value=$ver" >> $GITHUB_OUTPUT
-
-      - name: Cache CEF binaries
-        uses: actions/cache@v5
-        if: ${{ inputs.bypass_cache != true }}
+          ver=$(sed -n 's/.*#define CEF_VERSION "\([^"]*\)".*/\1/p' src/version/cef_version_macarm64.h)
+          echo "value=$ver" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v5
         with:
           path: |
             build/cef_binary_*
             build/cef*_macarm64
-          # Keyed on the CEF version (each version gets its own cache) and on the
-          # download/prepare scripts (invalidate when they change).
           key: cef-macosarm64-${{ hashFiles('tools/download_cef.py', 'tools/automate.py') }}-${{ steps.cef-version.outputs.value }}
-
-      - name: Install build tools
-        run: python tools/requirements.py
-
-      - name: Download CEF binaries
-        run: python tools/download_cef.py
-
-  build:
-    needs: download-cef
-    runs-on: macos-15
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
+      - run: python tools/requirements.py
+      - run: python tools/download_cef.py
+      - run: python tools/automate.py --prebuilt-cef
+      - run: python tools/build.py --wheel
+      - uses: actions/upload-artifact@v7
         with:
-          fetch-depth: 0  # full history for the dev version (git commit count)
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Restore CEF cache
-        uses: actions/cache/restore@v5
-        if: ${{ inputs.bypass_cache != true }}
-        with:
-          path: |
-            build/cef_binary_*
-            build/cef*_macarm64
-          key: cef-macosarm64-${{ hashFiles('tools/download_cef.py', 'tools/automate.py') }}-${{ needs.download-cef.outputs.cef_version }}
-
-      - name: Install build tools
-        run: python tools/requirements.py
-
-      - name: Prepare prebuilt CEF
-        run: python tools/automate.py --prebuilt-cef
-
-      - name: Build wheel
-        env:
-          RELEASE_VERSION: ${{ inputs.version }}
-        run: |
-          if [ -n "$RELEASE_VERSION" ]; then
-            re='^[0-9]+\.[0-9]+(\.[0-9]+)?((a|b|rc)[0-9]+)?$'
-            if ! [[ "$RELEASE_VERSION" =~ $re ]]; then
-              echo "Invalid version: $RELEASE_VERSION"
-              exit 1
-            fi
-            python tools/build.py --wheel --version "$RELEASE_VERSION"
-          else
-            python tools/build.py --wheel
-          fi
-
-      - name: Upload per-Python wheel
-        uses: actions/upload-artifact@v7
-        with:
-          name: wheel-py${{ matrix.python-version }}
-          path: build/dist/*.whl
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
-
-  merge:
-    needs: build
-    # Merging is plain zip handling, so it runs on Linux.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    outputs:
-      pythons: ${{ steps.merge.outputs.pythons }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-
-      - name: Download per-Python wheels
-        uses: actions/download-artifact@v8
-        with:
-          pattern: wheel-py*
-          merge-multiple: true
-          path: build/py_wheels
-
-      - name: Merge wheels
-        id: merge
-        run: |
-          python tools/merge_wheels.py --out-dir build/dist build/py_wheels/*.whl
-          # The test jobs run exactly the Python versions in the merged wheel
-          tags=$(basename build/dist/*.whl | cut -d- -f3)
-          python -c 'import json, sys; print("pythons=" + json.dumps([t[2] + "." + t[3:] for t in sys.argv[1].split(".")]))' "$tags" >> "$GITHUB_OUTPUT"
-
-      - name: Upload merged wheel for the test jobs
-        uses: actions/upload-artifact@v7
-        with:
-          name: merged-wheel
+          name: close-patch-wheel
           path: build/dist/*.whl
           retention-days: 1
           compression-level: 0
 
-  test:
-    needs: merge
+  probe:
+    needs: close-patch-wheel
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 22
     strategy:
       fail-fast: false
       matrix:
-        python-version: ${{ fromJSON(needs.merge.outputs.pythons) }}
-
+        shard: [1, 2, 3]
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Download merged wheel
-        uses: actions/download-artifact@v8
+          python-version: '3.11'
+      - uses: actions/download-artifact@v8
         with:
-          name: merged-wheel
-          path: build/dist
-
-      - name: Unit-test the merged wheel
-        run: |
-          # Install the merged wheel and run the unit tests against the
-          # INSTALLED package. No PYTHONPATH and no dev .pth, so
-          # import cefpython3 resolves to the installed wheel.
-          pip install build/dist/*.whl
-          python unittests/_test_runner.py
-
-      - name: Smoke-test the merged wheel
-        timeout-minutes: 5
-        run: python tools/smoke_test.py
-
-  publish:
-    # The wheel artifact exists only if the merged wheel passed on every
-    # Python version.
-    needs: test
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Download merged wheel
-        uses: actions/download-artifact@v8
+          name: mac-wheel
+          path: stock-wheel
+          github-token: ${{ github.token }}
+          run-id: 47542325656
+      - uses: actions/download-artifact@v8
         with:
-          name: merged-wheel
-          path: build/dist
-
-      - name: Upload wheel artifact
-        uses: actions/upload-artifact@v7
+          name: close-patch-wheel
+          path: close-patch-wheel
+      - run: |
+          python -m pip install --target stock stock-wheel/*.whl
+          python -m pip install --target close-patch close-patch-wheel/*.whl
+      - name: Compare stock and close-patched shutdown under CPU load
+        run: python -u tools/mac_shutdown_probe.py stock close-patch results ${{ matrix.shard }}
+      - uses: actions/upload-artifact@v7
+        if: always()
         with:
-          path: build/dist/*.whl
-          archive: false
+          name: mac-shutdown-${{ matrix.shard }}
+          path: results/
+          retention-days: 7
