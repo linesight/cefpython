@@ -1,208 +1,58 @@
-name: CI Windows
+name: Issue 742 paired Windows stress
 
-on:
-  push:
-    branches: ["master", "cefpython147"]
-  pull_request:
-    branches: ["master"]
-  workflow_dispatch:
-    inputs:
-      version:
-        description: "Release version, e.g. 147.1 or 147.0.1 (empty: dev version)"
-        type: string
-        default: ""
-      bypass_cache:
-        description: "Bypass all caches for a clean run"
-        type: boolean
-        default: false
+on: workflow_dispatch
+
+permissions:
+  actions: read
+  contents: read
 
 jobs:
-  download-cef:
-    runs-on: windows-latest
-    timeout-minutes: 15
-    outputs:
-      cef_version: ${{ steps.cef-version.outputs.value }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-
-      - name: Read CEF version
-        id: cef-version
-        run: |
-          $ver = (Select-String -Path src/version/cef_version_win.h `
-                  -Pattern '#define CEF_VERSION "([^"]+)"').Matches[0].Groups[1].Value
-          echo "value=$ver" >> $env:GITHUB_OUTPUT
-
-      - name: Cache CEF binaries
-        uses: actions/cache@v5
-        if: ${{ inputs.bypass_cache != true }}
-        with:
-          path: |
-            build/cef_binary_*
-            build/cef*_win64
-          # Keyed on the CEF version (each version gets its own cache) and on the
-          # download/prepare scripts (invalidate when they change).
-          key: cef-windows64-${{ hashFiles('tools/download_cef.py', 'tools/automate.py') }}-${{ steps.cef-version.outputs.value }}
-
-      - name: Install build tools
-        run: python tools/requirements.py
-
-      - name: Download CEF binaries
-        run: python tools/download_cef.py
-
-  build:
-    needs: download-cef
+  stress:
     runs-on: windows-2022
-    timeout-minutes: 75
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
-
+        python: ['3.10', '3.12']
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
-          fetch-depth: 0  # full history for the dev version (git commit count)
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
+          fetch-depth: 5
+      - uses: actions/setup-python@v6
         with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Restore CEF cache
-        uses: actions/cache/restore@v5
-        if: ${{ inputs.bypass_cache != true }}
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v8
         with:
-          path: |
-            build/cef_binary_*
-            build/cef*_win64
-          key: cef-windows64-${{ hashFiles('tools/download_cef.py', 'tools/automate.py') }}-${{ needs.download-cef.outputs.cef_version }}
-
-      - name: Install build tools
-        run: python tools/requirements.py
-
-      - name: Prepare prebuilt CEF
-        run: python tools/automate.py --prebuilt-cef
-
-      - name: Build wheel
-        env:
-          RELEASE_VERSION: ${{ inputs.version }}
-        run: |
-          if ($env:RELEASE_VERSION) {
-            if ($env:RELEASE_VERSION -cnotmatch '^[0-9]+\.[0-9]+(\.[0-9]+)?((a|b|rc)[0-9]+)?\z') {
-              Write-Output "Invalid version: $env:RELEASE_VERSION"
-              exit 1
-            }
-            python tools/build.py --wheel --version $env:RELEASE_VERSION
-          } else {
-            python tools/build.py --wheel
-          }
-
-      - name: Upload per-Python wheel
-        uses: actions/upload-artifact@v7
+          name: merged-wheel
+          path: wheel
+          run-id: 47494326954
+          github-token: ${{ github.token }}
+      - name: Install the already-tested Windows wheel
+        run: python -m pip install (Get-ChildItem wheel/*.whl).FullName
+      - name: Compare 10 pairs of full unit suites under CPU load
+        run: >-
+          python -u tools/issue742_stress.py
+          --baseline 96c741fdb0e19d4fe3b16df630e1a97a1ad762bd
+          --split 198032b046be71735e612a04c8fc39808708b7bd
+          --shard ${{ matrix.shard }}
+          --results stress-results
+      - uses: actions/upload-artifact@v7
+        if: always()
         with:
-          name: wheel-py${{ matrix.python-version }}
-          path: build/dist/*.whl
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
+          name: issue742-stress-${{ matrix.python }}-${{ matrix.shard }}
+          path: stress-results/
+          retention-days: 7
 
-  merge:
-    needs: build
-    # Merging is plain zip handling, so it runs on Linux.
+  report:
+    needs: stress
+    if: always()
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    outputs:
-      pythons: ${{ steps.merge.outputs.pythons }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
         with:
-          python-version: "3.12"
-
-      - name: Download per-Python wheels
-        uses: actions/download-artifact@v8
-        with:
-          pattern: wheel-py*
-          merge-multiple: true
-          path: build/py_wheels
-
-      - name: Merge wheels
-        id: merge
-        run: |
-          python tools/merge_wheels.py --out-dir build/dist build/py_wheels/*.whl
-          # The test jobs run exactly the Python versions in the merged wheel
-          tags=$(basename build/dist/*.whl | cut -d- -f3)
-          python -c 'import json, sys; print("pythons=" + json.dumps([t[2] + "." + t[3:] for t in sys.argv[1].split(".")]))' "$tags" >> "$GITHUB_OUTPUT"
-
-      - name: Upload merged wheel for the test jobs
-        uses: actions/upload-artifact@v7
-        with:
-          name: merged-wheel
-          path: build/dist/*.whl
-          retention-days: 1
-          compression-level: 0
-
-  test:
-    needs: merge
-    runs-on: windows-2022
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ${{ fromJSON(needs.merge.outputs.pythons) }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Download merged wheel
-        uses: actions/download-artifact@v8
-        with:
-          name: merged-wheel
-          path: build/dist
-
-      - name: Unit-test the merged wheel
-        run: |
-          # Install the merged wheel and run the unit tests against the
-          # INSTALLED package. No PYTHONPATH and no dev .pth, so
-          # import cefpython3 resolves to the installed wheel.
-          pip install (Get-ChildItem build/dist/*.whl).FullName
-          python unittests/_test_runner.py
-
-      - name: Smoke-test the merged wheel
-        timeout-minutes: 5
-        run: python tools/smoke_test.py
-
-  publish:
-    # The wheel artifact exists only if the merged wheel passed on every
-    # Python version.
-    needs: test
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Download merged wheel
-        uses: actions/download-artifact@v8
-        with:
-          name: merged-wheel
-          path: build/dist
-
-      - name: Upload wheel artifact
-        uses: actions/upload-artifact@v7
-        with:
-          path: build/dist/*.whl
-          archive: false
+          pattern: issue742-stress-*
+          path: reports
+      - name: Report the paired results
+        run: python -u tools/issue742_stress.py --report reports

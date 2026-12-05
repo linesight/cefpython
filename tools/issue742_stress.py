@@ -1,0 +1,183 @@
+"""Compare the two Issue #742 suites on the same Windows runner and wheel."""
+
+import argparse
+from collections import Counter
+from contextlib import ExitStack
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+from zipfile import ZipFile
+
+TIMEOUT_PREFIX = "ISSUE742_TIMEOUT_STATE "
+PASS = "[_test_runner.py] OK all unit tests succeeded"
+RESIZE_CONFIRMATIONS = (
+    "OnAutoResize reported the initial content size",
+    "OnAutoResize reported the changed content size",
+)
+
+
+def prepare_tests(ref, directory, variant):
+    archive = subprocess.check_output(["git", "archive", "--format=zip", ref, "unittests"])
+    with ZipFile(BytesIO(archive)) as snapshot:
+        snapshot.extractall(directory)
+    main_test = directory / "unittests" / "main_test.py"
+    source = main_test.read_text(encoding="utf-8")
+    if variant == "baseline":
+        source = source.replace(
+            "            self.OnAutoResizeContentResize_True = False\n",
+            "            self.OnAutoResizeContentResize_True = False\n"
+            "            self._issue742_sizes = []\n",
+        ).replace(
+            "    def OnAutoResize(self, browser, new_size, **_):\n",
+            "    def OnAutoResize(self, browser, new_size, **_):\n"
+            "        self._issue742_sizes.append(list(new_size))\n",
+        )
+    assertion = "        self.assertTrue(\n            async_completed,\n"
+    if source.count(assertion) != 1:
+        raise ValueError(f"Could not locate the timeout assertion in {ref}")
+    diagnostic = f'''        if not async_completed:
+            import json
+            main = cef.GetBrowserByIdentifier(MAIN_BROWSER_ID)
+            state = {{
+                "js": is_js_code_completed(),
+                "devtools_seen": global_handler.HasDevTools_True,
+                "main_exists": main is not None,
+                "devtools_open": main.HasDevTools() if main else None,
+                "popup_exists": cef.GetBrowserByIdentifier(POPUP_BROWSER_ID) is not None,
+                "loading_progress": display_handler2.OnLoadingProgressChange_Progress,
+                "missing": [type(obj).__name__ + "." + key
+                            for obj in async_objects for key, value in vars(obj).items()
+                            if "_True" in key and not value],
+                "resize_sizes": getattr(display_handler2, "_issue742_sizes", []),
+            }}
+            print({TIMEOUT_PREFIX!r} + json.dumps(state), flush=True)
+'''
+    instrumented = source.replace(assertion, diagnostic + assertion)
+    compile(instrumented, str(main_test), "exec")
+    main_test.write_text(instrumented, encoding="utf-8")
+
+
+def classify(exit_code, output, variant):
+    if exit_code == 0 and PASS in output:
+        if variant == "split" and not all(check in output for check in RESIZE_CONFIRMATIONS):
+            return "resize test did not run", None
+        return "pass", None
+    for line in output.splitlines():
+        if line.startswith(TIMEOUT_PREFIX):
+            state = json.loads(line[len(TIMEOUT_PREFIX):])
+            if (state["js"] and state["main_exists"] and state["devtools_seen"]
+                    and not state["devtools_open"] and not state["popup_exists"]
+                    and state["loading_progress"] == 1.0
+                    and state["missing"] == ["DisplayHandler2.OnAutoResizeContentResize_True"]):
+                if state["resize_sizes"]:
+                    return "resize-only timeout with callbacks", state
+                return "resize-only timeout without callbacks", state
+            return "other main_test timeout", state
+    if exit_code == "timeout":
+        return "outer suite timeout", None
+    return "other suite failure", None
+
+
+def run_suite(directory, log_file, variant):
+    started = time.monotonic()
+    with log_file.open("wb") as output:
+        process = subprocess.Popen(
+            [sys.executable, "-u", str(directory / "unittests" / "_test_runner.py")],
+            cwd=directory, stdout=output, stderr=subprocess.STDOUT,
+        )
+        try:
+            exit_code = process.wait(timeout=180)
+        except subprocess.TimeoutExpired:
+            exit_code = "timeout"
+        finally:
+            if process.poll() is None:
+                try:
+                    subprocess.run(["taskkill", "/pid", str(process.pid), "/t", "/f"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   timeout=15, check=False)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                    process.wait()
+    output = log_file.read_text(encoding="utf-8", errors="replace")
+    result, state = classify(exit_code, output, variant)
+    if result != "pass":
+        print("\n".join(output.splitlines()[-38:]), flush=True)
+    return {"result": result, "exit_code": exit_code, "state": state,
+            "seconds": round(time.monotonic() - started, 2)}
+
+
+def stop_worker(worker):
+    worker.terminate()
+    worker.wait()
+
+
+def stress(args):
+    results = args.results.resolve()
+    results.mkdir(parents=True, exist_ok=True)
+    rows = []
+    print(f"Python {sys.version.split()[0]}, {os.cpu_count()} CPUs, 8 load workers", flush=True)
+    with ExitStack() as stack:
+        temp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="cef742-")))
+        directories = {variant: temp / variant for variant in ("baseline", "split")}
+        for variant, ref in (("baseline", args.baseline), ("split", args.split)):
+            prepare_tests(ref, directories[variant], variant)
+        for _ in range(8):
+            worker = subprocess.Popen([sys.executable, "-c", "while True: pass"],
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+            stack.callback(stop_worker, worker)
+        for pair in range(1, args.pairs + 1):
+            order = ("baseline", "split") if (pair + args.shard) % 2 else ("split", "baseline")
+            for variant in order:
+                log = results / f"{pair:02d}-{variant}.log"
+                row = run_suite(directories[variant], log, variant)
+                row.update(pair=pair, variant=variant, shard=args.shard, python=sys.version.split()[0])
+                rows.append(row)
+                (results / "results.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
+                print(f"Pair {pair:02d}/{args.pairs} {variant}: {row['result']} "
+                      f"({row['seconds']}s, exit {row['exit_code']})", flush=True)
+    return int(any(row["variant"] == "split" and row["result"] != "pass" for row in rows))
+
+
+def report(root):
+    files = sorted(root.glob("*/results.json"))
+    rows = [row for path in files for row in json.loads(path.read_text(encoding="utf-8"))]
+    summary = ["### Issue #742 paired Windows stress", "",
+               "| Variant | Full suites | Passed | Resize-only timeouts | Other failures |",
+               "| --- | ---: | ---: | ---: | ---: |"]
+    failed = {}
+    for variant in ("baseline", "split"):
+        counts = Counter(row["result"] for row in rows if row["variant"] == variant)
+        suites = counts.total()
+        resize = sum(count for name, count in counts.items() if name.startswith("resize-only"))
+        failed[variant] = suites - counts["pass"]
+        summary.append(f"| {variant} | {suites} | {counts['pass']} | {resize} | "
+                       f"{failed[variant] - resize} |")
+        print(variant, dict(counts))
+    summary.extend(("", f"Received results from {len(files)} of 12 Windows jobs."))
+    text = "\n".join(summary) + "\n"
+    print(text)
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
+        output.write(text)
+    return int(len(files) != 12 or len(rows) != 240 or failed["split"] != 0)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--report", type=Path)
+    parser.add_argument("--results", type=Path)
+    parser.add_argument("--baseline")
+    parser.add_argument("--split")
+    parser.add_argument("--pairs", type=int, default=10)
+    parser.add_argument("--shard", type=int)
+    args = parser.parse_args()
+    return report(args.report) if args.report else stress(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
