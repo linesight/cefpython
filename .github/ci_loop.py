@@ -63,6 +63,7 @@ def run_once(case, variant, timeout, unittests, extra_env=None):
     text = out.decode("utf-8", "replace")
     error = ""
     trace = None
+    timing = None
     for line in text.splitlines():
         if not error and (line.startswith("AssertionError")
                           or "Error:" in line[:40]):
@@ -70,6 +71,11 @@ def run_once(case, variant, timeout, unittests, extra_env=None):
         if line.startswith("TRACE_JSON "):
             try:
                 trace = json.loads(line[len("TRACE_JSON "):])
+            except ValueError:
+                pass
+        if line.startswith("TRACE_TIME "):
+            try:
+                timing = json.loads(line[len("TRACE_TIME "):])
             except ValueError:
                 pass
     return {
@@ -80,6 +86,7 @@ def run_once(case, variant, timeout, unittests, extra_env=None):
         "seconds": round(seconds, 1),
         "error": error,
         "trace": trace,
+        "timing": timing,
     }, text
 
 

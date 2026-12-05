@@ -121,6 +121,35 @@ def trace_snapshot(marks, console_messages):
                                  for s, d in longest]}}))
 
 
+def cpu_model():
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    try:
+        import subprocess
+        return subprocess.check_output(
+            ["sysctl", "-n", "machdep.cpu.brand_string"],
+            universal_newlines=True).strip()
+    except Exception:
+        return "?"
+
+
+def trace_times(init_started, init, steps, shutdown):
+    """Print one TRACE_TIME line: seconds spent in each phase of the process."""
+    import json
+    import psutil
+    started = psutil.Process().create_time()
+    print("TRACE_TIME " + json.dumps({
+        "import": round(init_started - started, 3), "init": round(init, 3),
+        "steps": round(steps, 3), "shutdown": round(shutdown, 3),
+        "end_age": round(time.time() - started, 3),
+        "cpus": os.cpu_count(), "cpu": cpu_model()}))
+
+
 def with_extra_switches(switches):
     """CEFPYTHON_TEST_EXTRA_SWITCHES adds command line switches to the test:
     name[=value] items separated by ';'."""
@@ -330,7 +359,9 @@ class JavascriptBindingsChecks(object):
             "log_file": "",
             "root_cache_path": ROOT_CACHE_PATH,
         }
+        init_started = time.time()
         cef.Initialize(settings, switches=switches)
+        init_seconds = time.time() - init_started
 
         cef_active = True
 
@@ -343,8 +374,14 @@ class JavascriptBindingsChecks(object):
         self.addCleanup(shutdown_cef)
         subtest_message("cef.Initialize() ok")
 
+        steps_started = time.time()
         run_steps(self._steps(server))
+        steps_seconds = time.time() - steps_started
+        shutdown_started = time.time()
         shutdown_cef()
+        if TRACE:
+            trace_times(init_started, init_seconds, steps_seconds,
+                        time.time() - shutdown_started)
         subtest_message("cef.Shutdown() ok")
         show_test_summary(__file__)
 
