@@ -143,13 +143,19 @@ def cpu_model():
         return "?"
 
 
-def trace_times(init_started, init, steps, shutdown):
-    """Print one TRACE_TIME line: seconds spent in each phase of the process."""
+def trace_times(init_started, init, steps, shutdown, test_started,
+                server_ready):
+    """Print one TRACE_TIME line: seconds spent in each phase of the process.
+    import: process start to test start, server: PageServer() alone,
+    pre_init: test start to cef.Initialize()."""
     import json
     import psutil
     started = psutil.Process().create_time()
     print("TRACE_TIME " + json.dumps({
-        "import": round(init_started - started, 3), "init": round(init, 3),
+        "import": round(test_started - started, 3),
+        "server": round(server_ready - test_started, 3),
+        "pre_init": round(init_started - test_started, 3),
+        "init": round(init, 3),
         "steps": round(steps, 3), "shutdown": round(shutdown, 3),
         "end_age": round(time.time() - started, 3),
         "cpus": os.cpu_count(), "cpu": cpu_model()}))
@@ -345,6 +351,7 @@ class JavascriptBindingsChecks(object):
     SEPARATE_PROCESS = None  # whether the iframe runs in its own process
 
     def test_cross_site_iframe(self):
+        test_started = time.time()
         print("")
         print("CEF Python {ver}".format(ver=cef.__version__))
         print("Python {ver}".format(ver=sys.version[:6]))
@@ -353,6 +360,7 @@ class JavascriptBindingsChecks(object):
         print("Variant: {variant}".format(variant=VARIANT))
 
         server = PageServer()
+        server_ready = time.time()
         thread = threading.Thread(target=server.serve_forever)
         thread.daemon = True
         thread.start()
@@ -386,7 +394,8 @@ class JavascriptBindingsChecks(object):
         shutdown_cef()
         if TRACE:
             trace_times(init_started, init_seconds, steps_seconds,
-                        time.time() - shutdown_started)
+                        time.time() - shutdown_started, test_started,
+                        server_ready)
         subtest_message("cef.Shutdown() ok")
         show_test_summary(__file__)
 
