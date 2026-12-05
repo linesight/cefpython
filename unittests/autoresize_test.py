@@ -8,7 +8,7 @@ import os
 import unittest
 
 import _test_runner
-from _common import (LINUX, ROOT_CACHE_PATH, do_message_loop_work,
+from _common import (ROOT_CACHE_PATH, do_message_loop_work,
                      run_message_loop_until, show_test_summary,
                      subtest_message)
 from cefpython3 import cefpython as cef
@@ -36,7 +36,6 @@ class AutoResizeHandler:
 
 
 class AutoResizeTest_IsolatedTest(unittest.TestCase):
-    @unittest.skipIf(LINUX, "CEF issue #4038")
     def test_content_resize(self):
         self.assertTrue(cef.Initialize({
             "log_severity": cef.LOGSEVERITY_WARNING,
