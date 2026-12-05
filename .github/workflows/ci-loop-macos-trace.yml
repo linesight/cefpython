@@ -20,7 +20,7 @@ on:
       variants:
         description: "Comma separated test variants"
         type: string
-        default: "baseline,blank,blankwait"
+        default: "baseline,late300,late600"
 
 jobs:
   loop:
@@ -55,11 +55,23 @@ jobs:
           python .github/ci_loop.py run \
               --trace \
               --runs "${{ inputs.runs || '6' }}" \
-              --variants "${{ inputs.variants || 'baseline,blank,blankwait' }}" \
+              --variants "${{ inputs.variants || 'baseline,late300,late600' }}" \
               --label "macos-15" \
               --seed "${{ matrix.shard }}" \
               --out loop-out \
-              --deadline-minutes 120
+              --deadline-minutes 70
+
+      - name: Run the loop without spare renderers
+        run: |
+          python .github/ci_loop.py run \
+              --trace \
+              --runs "${{ inputs.runs || '6' }}" \
+              --variants "baseline,blank" \
+              --switches "disable-features=SpareRendererForSitePerProcess" \
+              --label "macos-15-nospare" \
+              --seed "n${{ matrix.shard }}" \
+              --out loop-out \
+              --deadline-minutes 70
 
       - name: Summarize this shard
         if: always()
