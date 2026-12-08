@@ -10,6 +10,7 @@
 
 void PostTaskWrapper(int threadId, int64_t taskId);
 void PostDelayedTaskWrapper(int threadId, int64_t delay_ms, int64_t taskId);
+void WaitForUIThread();
 
 CefRefPtr<CefTask> CreateTask_SetCookie(
         CefCookieManager* obj,

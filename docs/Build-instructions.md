@@ -156,6 +156,9 @@ python unittests/_test_runner.py
 On Linux this requires a display - either a real one or Xvfb:
 `xvfb-run python unittests/_test_runner.py`.
 
+Some tests embed browsers in native windows, made with pywin32 on Windows
+(`pip install pywin32`) and python-xlib on Linux (`pip install python-xlib`).
+
 ### 5. Build a wheel package
 
 ```

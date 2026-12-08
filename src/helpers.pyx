@@ -41,7 +41,8 @@ def ExceptHook(exc_type, exc_value, exc_trace):
     # There is a strange bug on Mac. Sometimes except message is not
     # printed if QuitMessageLoop and Shutdown were called before the print
     # message above.
-    QuitMessageLoop()
+    if not g_multi_threaded_message_loop:
+        QuitMessageLoop()
     Shutdown()
     # noinspection PyProtectedMember
     os._exit(1)

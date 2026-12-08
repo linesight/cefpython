@@ -129,7 +129,7 @@ repository:
     function for posting tasks between these various threads
   - The "UI" thread is application main thread unless you
     use ApplicationSettings.[multi_threaded_message_loop](../api/ApplicationSettings.md#multi_threaded_message_loop)
-    option on Windows in which case the UI thread will no more
+    option on Windows or Linux in which case the UI thread will no more
     be application main thread
   - Do not perform blocking operations on any CEF thread other
     than the Browser process FILE thread. Otherwise this can
@@ -487,7 +487,7 @@ is no more application's main thread, and that makes it a bit harder
 to correctly use CEF API. API docs explain on which threads a function
 may be called and in case of handlers' callbacks (and other interfaces)
 it is stated on which thread a callback will be called. See also
-[Issue #133](../../../issues/133).
+[Issue #133](../../../issues/133). This option is also supported on Linux.
 
 **Mac: external message pump**
 

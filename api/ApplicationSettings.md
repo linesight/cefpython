@@ -280,13 +280,14 @@ Accepted values - constants available in the cefpython module:
 
 (bool)
 Set to true (1) to have the browser process message loop run in a separate
-thread. If false (0) than the [cefpython](cefpython.md).MessageLoopWork()
-function must be called from your application message loop. This option is
-only supported on Windows.
+thread. If false (0) then the [cefpython](cefpython.md).MessageLoop() or
+MessageLoopWork() function must be called, unless
+[external_message_pump](#external_message_pump) is enabled. This option is
+only supported on Windows and Linux.
 
 When this option is set to true, you don't call CEF message loop explicitilly
 anymore. Also app's main thread is no more CEF's UI thread, thus many of API
-calls will require using cef.[cefpython.md#posttask](PostTask) function to run
+calls will require using cef.[PostTask](cefpython.md#posttask) function to run
 code on UI thread. You should also pay attention when reading API docs, as many
 handlers/callbacks execute on specific threads, so when this option is On then
 your app's code can start executing on different threads.

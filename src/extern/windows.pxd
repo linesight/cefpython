@@ -115,6 +115,9 @@ cdef extern from "Windows.h" nogil:
 
     cdef DWORD GetLastError()
     cdef BOOL IsWindow(HWND hWnd)
+    cdef BOOL DestroyWindow(HWND hWnd)
+    cdef DWORD GetWindowThreadProcessId(HWND hWnd, DWORD* lpdwProcessId)
+    cdef DWORD GetCurrentThreadId()
 
     cdef LRESULT DefWindowProc(
             HWND hWnd,  UINT Msg, WPARAM wParam, LPARAM lParam)

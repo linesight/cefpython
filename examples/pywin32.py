@@ -6,12 +6,10 @@
 #   python pywin32.py --multi-threaded
 #
 # By passing --multi-threaded arg CEF will run using multi threaded
-# message loop which has best performance on Windows. However there
-# is one issue with it on exit, see "Known issues" below. See also
-# docs/Tutorial.md and the "Message loop" section.
-#
-# Known issues:
-# - Crash on exit with multi threaded message loop (Issue #380)
+# message loop which has best performance on Windows. See also
+# docs/Tutorial.md and the "Message loop" section. In that mode the
+# message loop of this thread must keep running until OnBeforeClose, which
+# ends it (see LifespanHandler), and only then cef.Shutdown() is called.
 
 from cefpython3 import cefpython as cef
 
@@ -20,6 +18,7 @@ import math
 import os
 import platform
 import sys
+import threading
 
 import win32api
 import win32con
@@ -28,6 +27,12 @@ import win32gui
 # Globals
 WindowUtils = cef.WindowUtils()
 g_multi_threaded = False
+g_main_thread_id = win32api.GetCurrentThreadId()
+# Multi-threaded: the browser is created on CEF's UI thread, the window can
+# be closed before that. Both threads use these, so they are locked.
+g_lock = threading.Lock()
+g_browser_created = False
+g_close_requested = False
 
 
 def main():
@@ -113,10 +118,20 @@ def check_versions():
 
 
 def create_browser(window_info, settings, url):
+    global g_browser_created
     assert(cef.IsThread(cef.TID_UI))
-    cef.CreateBrowserSync(window_info=window_info,
-                          settings=settings,
-                          url=url)
+    browser = cef.CreateBrowserSync(window_info=window_info,
+                                    settings=settings,
+                                    url=url)
+    if g_multi_threaded:
+        browser.SetClientHandler(LifespanHandler())
+    with g_lock:
+        g_browser_created = True
+        close_requested = g_close_requested
+    if close_requested:
+        # The window was closed while the browser was being created. CEF
+        # posts WM_CLOSE to the window again, which then is destroyed.
+        browser.CloseBrowser(True)
 
 
 def create_window(title, class_name, width, height, window_proc, icon):
@@ -179,15 +194,31 @@ def create_window(title, class_name, width, height, window_proc, icon):
 
 
 def close_window(window_handle, message, wparam, lparam):
-    browser = cef.GetBrowserByWindowHandle(window_handle)
-    browser.CloseBrowser(True)
+    global g_close_requested
+    with g_lock:
+        browser = cef.GetBrowserByWindowHandle(window_handle)
+        if not browser and g_multi_threaded and not g_browser_created:
+            g_close_requested = True
+            return 0
+    if browser:
+        browser.CloseBrowser(True)
     # OFF: win32gui.DestroyWindow(window_handle)
     return win32gui.DefWindowProc(window_handle, message, wparam, lparam)
 
 
 def exit_app(*_):
-    win32gui.PostQuitMessage(0)
+    # Multi-threaded: the message loop goes on until OnBeforeClose.
+    if not g_multi_threaded:
+        win32gui.PostQuitMessage(0)
     return 0
+
+
+class LifespanHandler(object):
+    # Called on CEF's UI thread, so a message is posted to the main thread.
+    def OnBeforeClose(self, browser, **_):
+        if not browser.IsPopup():
+            win32api.PostThreadMessage(g_main_thread_id, win32con.WM_QUIT,
+                                       0, 0)
 
 
 if __name__ == '__main__':
