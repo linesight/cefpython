@@ -313,6 +313,10 @@ cdef unique_ptr[MainMessageLoopExternalPump] g_external_message_pump
 cdef py_bool g_MessageLoop_called = False
 cdef py_bool g_MessageLoopWork_called = False
 cdef py_bool g_cef_initialized_successfully = False
+cdef py_bool g_multi_threaded_message_loop = False
+cdef object g_initialize_thread = None
+cdef py_bool g_shutdown_running = False
+cdef py_bool g_shutdown_done = False
 
 cdef dict g_globalClientCallbacks = {}
 
@@ -700,7 +704,13 @@ def Initialize(applicationSettings=None, commandLineSwitches=None, **kwargs):
     IF UNAME_SYSNAME == "Linux":
         free(argv)
 
-    global g_cef_initialized_successfully
+    global g_cef_initialized_successfully, g_multi_threaded_message_loop
+    global g_initialize_thread
+    if ret and not g_cef_initialized_successfully:
+        # CEF ignores the settings of a repeated Initialize().
+        g_multi_threaded_message_loop = bool(
+                cefApplicationSettings.multi_threaded_message_loop)
+        g_initialize_thread = threading.get_ident()
     g_cef_initialized_successfully = bool(ret)
 
     if not ret:
@@ -903,6 +913,10 @@ def CreateBrowserSync(windowInfo=None,
 def MessageLoop():
     Debug("MessageLoop()")
 
+    if g_multi_threaded_message_loop:
+        raise Exception("MessageLoop() cannot be called when"
+                        " multi_threaded_message_loop is enabled")
+
     if not g_MessageLoop_called:
         global g_MessageLoop_called
         g_MessageLoop_called = True
@@ -921,6 +935,10 @@ def MessageLoopWork():
     # GIL must be released here otherwise we will get dead lock
     # when calling from c++ to python.
 
+    if g_multi_threaded_message_loop:
+        raise Exception("MessageLoopWork() cannot be called when"
+                        " multi_threaded_message_loop is enabled")
+
     if not g_MessageLoopWork_called:
         global g_MessageLoopWork_called
         g_MessageLoopWork_called = True
@@ -934,11 +952,95 @@ def SingleMessageLoop():
 
 def QuitMessageLoop():
     Debug("QuitMessageLoop()")
+    # Called on the main thread in this mode, CEF kills the process.
+    if g_multi_threaded_message_loop:
+        raise Exception("QuitMessageLoop() cannot be called when"
+                        " multi_threaded_message_loop is enabled")
     with nogil:
         CefQuitMessageLoop()
 
+cdef void ShutdownMessageLoopWork() except *:
+    # Give browsers 0.2 sec to close. With a multi-threaded message loop
+    # CEF's UI thread closes them by itself and CefDoMessageLoopWork()
+    # must not be called. Wait for the UI thread instead, so that the time
+    # its callbacks run does not count, and for as long as browsers keep
+    # closing. This also lets the tasks queued on the UI thread at startup
+    # run before CefShutdown(), which can crash otherwise.
+    cdef int closed = len(g_unreferenced_browsers)
+    cdef int left = 20
+    while left > 0:
+        left -= 1
+        if g_multi_threaded_message_loop:
+            with nogil:
+                WaitForUIThread()
+            if not len(g_pyBrowsers):
+                return
+            if len(g_unreferenced_browsers) > closed:
+                closed = len(g_unreferenced_browsers)
+                left = 20
+        else:
+            for __ in range(10):
+                with nogil:
+                    CefDoMessageLoopWork()
+        time.sleep(0.01)
+
+IF UNAME_SYSNAME == "Windows":
+    def _ShutdownDestroyBrowserWindows(list browser_ids):
+        # Runs on the UI thread, which owns the windows of the browsers.
+        # Destroying the window of a browser closes it. OnBeforeClose comes
+        # before DestroyWindow() returns, or later when the page has unload
+        # handlers, which the wait after this covers.
+        cdef PyBrowser browser
+        cdef CefRefPtr[CefBrowserHost] host
+        cdef HWND hwnd
+        for browser_id in browser_ids:
+            browser = GetPyBrowserById(browser_id)
+            if browser is None or not browser.cefBrowser.get():
+                continue
+            host = browser.cefBrowser.get().GetHost()
+            browser = None
+            # The handle of a windowless browser is a window of the
+            # application, it has no window of its own.
+            if not host.get() or host.get().IsWindowRenderingDisabled():
+                continue
+            hwnd = host.get().GetWindowHandle()
+            if not hwnd or not IsWindow(hwnd) \
+                    or GetWindowThreadProcessId(hwnd, NULL) \
+                    != GetCurrentThreadId():
+                continue
+            Debug("Shutdown(): destroy the window of browser %s" % browser_id)
+            # Without the GIL: destroying a child window sends messages to
+            # its parent, whose window procedure on the main thread may need
+            # the GIL.
+            with nogil:
+                DestroyWindow(hwnd)
+
 def Shutdown():
+    global g_shutdown_running
     Debug("Shutdown()")
+
+    if g_shutdown_done:
+        Debug("Shutdown() was already called")
+        return
+    # CEF rejects CefShutdown() on any other thread. Return before closing
+    # and removing the browsers, as CEF keeps running.
+    if g_initialize_thread is not None \
+            and threading.get_ident() != g_initialize_thread:
+        Error("Shutdown() must be called on the thread that called"
+              " Initialize()")
+        return
+    # A window procedure that runs while Shutdown() waits can call it again.
+    if g_shutdown_running:
+        Debug("Shutdown() is already running")
+        return
+    g_shutdown_running = True
+    try:
+        _Shutdown()
+    finally:
+        g_shutdown_running = False
+
+def _Shutdown():
+    global g_multi_threaded_message_loop, g_shutdown_done
 
     # Run some message loop work, force closing browsers and then run
     # some message loop work again for the browsers to close cleanly.
@@ -975,11 +1077,7 @@ def Shutdown():
     # and closes browser automatically if you give it some time.
     # If the time was not enough, then there is an emergency plan,
     # the code block further down that checks len(g_pyBrowsers).
-    for _ in range(20):
-        for __ in range(10):
-            with nogil:
-                CefDoMessageLoopWork()
-        time.sleep(0.01)
+    ShutdownMessageLoopWork()
 
     # Emergency plan in case the code above didn't close browsers,
     # and neither browsers were closed in client app. This code
@@ -987,33 +1085,51 @@ def Shutdown():
     # and then free global g_pyBrowsers list that keeps CEF
     # references alive.
     if len(g_pyBrowsers):
-        browsers_list = []
-        for browserId in g_pyBrowsers:
-            # Cannot close browser here otherwise error:
-            # > dictionary changed size during iteration
-            browsers_list.append(browserId)
+        # Copy the ids, as g_pyBrowsers changes while browsers are closed
+        # (also from the UI thread with a multi-threaded message loop).
+        browsers_list = list(g_pyBrowsers)
         browser_close_forced = False
         for browserId in browsers_list:
             browser = GetPyBrowserById(browserId)
             if browser and browserId not in g_closed_browsers:
                 Debug("WARNING: Browser was not closed with CloseBrowser call."
                       " Will close it safely now, but this will delay CEF"
-                      " shutdown by 0.2 sec.")
+                      " shutdown.")
                 browser.CloseBrowser(True)
                 browser_close_forced = True
             browser = None  # free reference
-            RemovePyBrowser(browserId)
+            if not g_multi_threaded_message_loop:
+                # With a multi-threaded message loop OnBeforeClose removes
+                # the browsers on the UI thread, removing one here could
+                # invalidate it during its callback.
+                RemovePyBrowser(browserId)
         if browser_close_forced:
-            for _ in range(20):
-                for __ in range(10):
-                    with nogil:
-                        CefDoMessageLoopWork()
-                time.sleep(0.01)
+            ShutdownMessageLoopWork()
+        IF UNAME_SYSNAME == "Windows":
+            if g_multi_threaded_message_loop and len(g_pyBrowsers):
+                # An embedded browser closes when the window it is embedded
+                # in is destroyed. CloseBrowser() posts WM_CLOSE to that
+                # window, but the application may not destroy it now, e.g.
+                # Tk handles WM_CLOSE in its own event loop. CefShutdown()
+                # would then destroy the browser itself, and OnBeforeClose
+                # would not reach the application. So destroy the windows of
+                # the browsers that are still open.
+                PostTask(TID_UI, _ShutdownDestroyBrowserWindows,
+                         list(g_pyBrowsers))
+                ShutdownMessageLoopWork()
         # Message loop work was run, so handlers callbacks might got called
         # and browsers might still be in g_pyBrowsers.
-        for browserId in browsers_list:
-            if browserId in g_pyBrowsers:
-                RemovePyBrowser(browserId)
+        def remove_browsers():
+            for browserId in browsers_list:
+                if browserId in g_pyBrowsers:
+                    RemovePyBrowser(browserId)
+        if g_multi_threaded_message_loop:
+            # On the UI thread no callback uses a browser while it is removed.
+            PostTask(TID_UI, remove_browsers)
+            with nogil:
+                WaitForUIThread()
+        else:
+            remove_browsers()
 
     # If the the two code blocks above, that tried to close browsers
     # and free CEF references, failed, then display an error about it!
@@ -1037,6 +1153,11 @@ def Shutdown():
     Debug("CefShutdown()")
     with nogil:
         CefShutdown()
+    g_multi_threaded_message_loop = False
+    # Without a successful Initialize() there was nothing to shut down, so a
+    # call after one must still run.
+    if g_initialize_thread is not None:
+        g_shutdown_done = True
 
     # Additional cleanup on Mac, see util_mac.mm.
     IF UNAME_SYSNAME == "Darwin":

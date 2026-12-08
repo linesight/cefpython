@@ -182,6 +182,8 @@ jobs:
           # INSTALLED package. No PYTHONPATH and no dev .pth, so
           # import cefpython3 resolves to the installed wheel.
           pip install (Get-ChildItem build/dist/*.whl).FullName
+          # Native windows for the tests (unittests/_native_window.py).
+          pip install pywin32
           python unittests/_test_runner.py
 
       - name: Smoke-test the merged wheel

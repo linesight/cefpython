@@ -394,6 +394,7 @@ is not included in that list.
 | __Return__ | tuple(bytes buffer, int width, int height) |
 
 Currently available only on Linux (Issue [#427](../../../issues/427)).
+Must be called on the UI thread.
 
 Get browser contents as image. Only screen visible contents are returned.
 
@@ -711,7 +712,7 @@ Description from upstream CEF:
 | height | int |
 | __Return__ | void |
 
-Linux-only. Set window bounds.
+Linux-only. Set window bounds. Must be called on the UI thread.
 
 
 ### SendKeyEvent

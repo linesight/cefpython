@@ -261,7 +261,7 @@ Return CEF Python and CEF versions dictionary with keys:
 | switches (optional) | [CommandLineSwitches](CommandLineSwitches.md) |
 | __Return__ | bool |
 
-This function should be called on the main application thread (UI thread) to initialize CEF when the application is started. A successful call to Initialize() must have a corresponding call to Shutdown() so that CEF exits cleanly. Otherwise when application closes data (eg. storage, cookies) might not be saved to disk or the process might freeze (experienced on Windows XP).
+This function should be called on the main application thread to initialize CEF when the application is started. A successful call to Initialize() must have a corresponding call to Shutdown() so that CEF exits cleanly. Otherwise when application closes data (eg. storage, cookies) might not be saved to disk or the process might freeze (experienced on Windows XP).
 
 Returns False if CEF could not be initialized, for example when another
 instance of the application is already running with the same
@@ -326,7 +326,8 @@ CPU usage. This function should only be called on the main application
 thread (UI thread) and only if cefpython.Initialize() is called with a
 [ApplicationSettings](ApplicationSettings.md).multi_threaded_message_loop
 value of false. This function will block until a quit message is received
-by the system.
+by the system. It raises an Exception when multi_threaded_message_loop is
+enabled.
 
 See also MessageLoopWork().
 
@@ -337,7 +338,8 @@ See also MessageLoopWork().
 | --- | --- |
 | __Return__ | void |
 
-Call this function in a periodic timer (eg. 10ms).
+Call this function in a periodic timer (eg. 10ms). It raises an Exception
+when multi_threaded_message_loop is enabled.
 
 Description from upstream CEF:
 > Perform a single iteration of CEF message loop processing. This function is
@@ -400,7 +402,7 @@ function behaves similarly to PostTask above, but with an additional
 | --- | --- |
 | __Return__ | void |
 
-Quit the CEF message loop that was started by calling cefpython.MessageLoop(). This function should only be called on the main application thread (UI thread) and only if cefpython.MessageLoop() was used.
+Quit the CEF message loop that was started by calling cefpython.MessageLoop(). This function should only be called on the main application thread (UI thread) and only if cefpython.MessageLoop() was used. It raises an Exception when multi_threaded_message_loop is enabled.
 
 
 ### SetGlobalClientCallback
@@ -452,9 +454,11 @@ modal message loop. Set to false after exiting the modal message loop.
 | --- | --- |
 | __Return__ | void |
 
-This function should be called on the main application thread (UI thread) to shut down CEF before the application exits.
+This function should be called on the main application thread to shut down CEF before the application exits. It must be called on the thread that called Initialize(). Called on another thread, it logs an error and returns without closing any browser or shutting down CEF.
 
 You must call this function so that CEF shuts down cleanly. Remember also to delete all CEF browsers references for the browsers to shut down cleanly. For an example see the wxpython.py example MainFrame.OnClose().
+
+When [ApplicationSettings](ApplicationSettings.md).[multi_threaded_message_loop](ApplicationSettings.md#multi_threaded_message_loop) is enabled, call this function on the main application thread too, not on CEF's UI thread. Close the browsers first and keep the message loop of the application running until [LifespanHandler](LifespanHandler.md).OnBeforeClose() was called for all of them, then call this function. As a fallback it waits a short time for the browsers to close, including a running OnBeforeClose(), and then closes the browsers that are still open. On Windows a browser embedded in a window of the application closes when that window is destroyed, CEF posts WM_CLOSE to the top-level window for that. When the application does not destroy it meanwhile (Tk handles WM_CLOSE only in its own event loop, for example), this function destroys the window of the browser itself. This is best effort, a browser that is still open can lose its OnBeforeClose() callback. On Linux CEF closes the window of the browser itself, so keep the window it is embedded in until OnBeforeClose() was called: when that window is destroyed first, OnBeforeClose() does not come before Shutdown(). On Windows the wait dispatches the window messages of the main thread, so that browsers embedded in a window of the application can be created and closed, which means that the window procedures of the application can run inside this function. OnBeforeClose() runs on CEF's UI thread, so to end the message loop of the application from it post a message to the main thread, on Windows with PostThreadMessage(). See the pywin32.py example.
 
 
 ### UnraisableHook
