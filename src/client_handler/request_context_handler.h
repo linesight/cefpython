@@ -18,17 +18,25 @@ class RequestContextHandler :
 {
 private:
     CefRefPtr<CefBrowser> browser_;
+    int64_t initCallbackId_;
 
 public:
     // Browser may be NULL when instantiated from cefpython.CreateBrowserSync.
     // In such case SetBrowser will be called after browser creation.
     explicit RequestContextHandler(CefRefPtr<CefBrowser> browser)
-            : browser_(browser) {
+            : browser_(browser), initCallbackId_(0) {
+    }
+
+    explicit RequestContextHandler(int64_t initCallbackId)
+            : initCallbackId_(initCallbackId) {
     }
 
     void SetBrowser(CefRefPtr<CefBrowser> browser) {
         browser_ = browser;
     }
+
+    void OnRequestContextInitialized(
+            CefRefPtr<CefRequestContext> request_context) override;
 
 private:
     IMPLEMENT_REFCOUNTING(RequestContextHandler);

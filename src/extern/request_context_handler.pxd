@@ -2,10 +2,12 @@
 # All rights reserved. Licensed under BSD 3-clause license.
 # Project website: https://github.com/cztomczak/cefpython
 
+from libc.stdint cimport int64_t
 from cef_ptr cimport CefRefPtr
 from cef_browser cimport CefBrowser
 
 cdef extern from "client_handler/request_context_handler.h":
     cdef cppclass RequestContextHandler:
         RequestContextHandler(CefRefPtr[CefBrowser] browser)
+        RequestContextHandler(int64_t initCallbackId)
         void SetBrowser(CefRefPtr[CefBrowser] browser)

@@ -12,11 +12,17 @@ Checked:
     cookieable_schemes_*, cache_path with relative path, nonexistent child
     directory, and pathlib.Path; persist_session_cookies is accepted, its
     effect is not verified here).
- 4. Invalid argument errors.
- 5. Post-shutdown read-only SQLite check that Default contains global_cookie
-    and none of the checked in-memory cookie names appear in discovered
-    Cookies DBs under root_cache_path.
- 6. unique_request_context_per_browser=True smoke test: default browsers get
+ 4. CreateContext(..., on_initialized=...) for in-memory, Default, and a new
+    non-Default disk-backed profile directory (creating a browser on the first
+    try inside the callback without polling), keyword-only dispatch on TID_UI,
+    concurrent pending callbacks, nested creation inside a callback, callback
+    retention while pending and release on completion/shutdown, sys.excepthook
+    forwarding, no duplicate delivery, and cancellation on Shutdown().
+ 5. Invalid argument errors (including pre-Initialize() and post-Shutdown()).
+ 6. Post-shutdown read-only SQLite check that Default contains global_cookie,
+    Profile1 contains profile1_cookie, and none of the checked in-memory
+    cookie names appear in discovered Cookies DBs under root_cache_path.
+ 7. unique_request_context_per_browser=True smoke test: default browsers get
     non-global contexts sharing storage, while an explicit in-memory context
     stays isolated. The Python binding does not expose handler identity, so
     uniqueness itself is not asserted here.
@@ -39,7 +45,9 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import traceback
 import urllib.parse
+import weakref
 
 PAGE = """
 <!DOCTYPE html>
@@ -129,7 +137,8 @@ class RequestContextTest_IsolatedTest(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "Initialize"):
             cef.RequestContext.GetGlobalContext()
         with self.assertRaisesRegex(Exception, "Initialize"):
-            cef.RequestContext.CreateContext()
+            cef.RequestContext.CreateContext(
+                    on_initialized=lambda *, request_context: None)
         subtest_message("pre-Initialize() errors ok")
 
         server = PageServer()
@@ -167,7 +176,7 @@ class RequestContextTest_IsolatedTest(unittest.TestCase):
 
         browsers = []
 
-        def open_page(name, context=None, cookie=None):
+        def create_page_browser(name, context=None, cookie=None):
             window_info = cef.WindowInfo()
             window_info.SetAsOffscreen(0)
             url = "{base}/page?id={name}".format(base=server.base_url,
@@ -176,9 +185,14 @@ class RequestContextTest_IsolatedTest(unittest.TestCase):
                 url += "&cookie=" + cookie
             browser = cef.CreateBrowserSync(window_info=window_info, url=url,
                                             request_context=context)
+            if browser is not None:
+                browsers.append(browser)
+                browser.SetClientHandler(RenderHandler())
+            return browser
+
+        def open_page(name, context=None, cookie=None):
+            browser = create_page_browser(name, context, cookie)
             self.assertIsNotNone(browser, "Failed to create browser " + name)
-            browser.SetClientHandler(RenderHandler())
-            browsers.append(browser)
             completed = run_message_loop_until(
                     lambda: name in server.reports)
             self.assertTrue(completed, "Timed out waiting for page " + name)
@@ -295,15 +309,156 @@ class RequestContextTest_IsolatedTest(unittest.TestCase):
             self.assertTrue(same_path(rel_ctx.GetCachePath(), default_dir))
             self.assertTrue(rel_ctx.IsSharingWith(global_ctx))
 
-            new_dir = os.path.join(root_cache_path, "NonexistentProfile")
-            new_ctx = cef.RequestContext.CreateContext({"cache_path": new_dir})
-            self.assertTrue(same_path(new_ctx.GetCachePath(), new_dir))
-
             path_ctx = cef.RequestContext.CreateContext(
                     {"cache_path": pathlib.Path(root_cache_path) / "Default"})
             self.assertTrue(same_path(path_ctx.GetCachePath(), default_dir))
             self.assertTrue(path_ctx.IsSharingWith(global_ctx))
             subtest_message("RequestContextSettings ok")
+
+            # on_initialized: keyword-only dispatch, TID_UI, retention while
+            # pending and release after completion
+            inmem_calls = []
+            inmem_threads = []
+
+            def on_inmem_ready(*, request_context):
+                inmem_threads.append(cef.IsThread(cef.TID_UI))
+                inmem_calls.append(request_context)
+
+            inmem_ref = weakref.ref(on_inmem_ready)
+            inmem_cb_ctx = cef.RequestContext.CreateContext(
+                    on_initialized=on_inmem_ready)
+            del on_inmem_ready
+            # Strong reference kept while pending
+            self.assertIsNotNone(inmem_ref())
+
+            # on_initialized=None behaves the same as omitting it
+            none_cb_ctx = cef.RequestContext.CreateContext(on_initialized=None)
+            self.assertFalse(none_cb_ctx.IsGlobal())
+
+            # Queue multiple contexts before pumping the loop (concurrent IDs)
+            default_calls = []
+            nested_calls = []
+            nested_ctx_holder = []
+
+            def on_default_ready(*, request_context):
+                default_calls.append(request_context)
+                nested_ctx_holder.append(cef.RequestContext.CreateContext(
+                        on_initialized=lambda *, request_context:
+                                nested_calls.append(request_context)))
+
+            default_cb_ctx = cef.RequestContext.CreateContext(
+                    {"cache_path": default_dir},
+                    on_initialized=on_default_ready)
+            del on_default_ready
+
+            completed = run_message_loop_until(
+                    lambda: bool(inmem_calls) and bool(default_calls)
+                    and bool(nested_calls))
+            self.assertTrue(completed, "Timed out waiting for init callbacks")
+            self.assertIsNone(inmem_ref())
+            self.assertEqual(inmem_threads, [True])
+            self.assertEqual(len(inmem_calls), 1)
+            self.assertTrue(inmem_calls[0].IsSame(inmem_cb_ctx))
+            self.assertFalse(inmem_calls[0].IsGlobal())
+            self.assertEqual(inmem_calls[0].GetCachePath(), "")
+
+            self.assertEqual(len(default_calls), 1)
+            self.assertTrue(default_calls[0].IsSame(default_cb_ctx))
+            self.assertFalse(default_calls[0].IsGlobal())
+            self.assertTrue(default_calls[0].IsSharingWith(global_ctx))
+
+            self.assertEqual(len(nested_calls), 1)
+            self.assertEqual(len(nested_ctx_holder), 1)
+            self.assertTrue(nested_calls[0].IsSame(nested_ctx_holder[0]))
+            self.assertFalse(nested_calls[0].IsGlobal())
+
+            # on_initialized: new non-Default disk-backed profile directory.
+            # CreateBrowserSync() must succeed on the first try inside the
+            # callback with no retry/polling loop. Record state inside the
+            # callback and assert outside so failures are not swallowed by
+            # sys.excepthook.
+            profile1_dir = os.path.join(root_cache_path, "Profile1")
+            self.assertFalse(os.path.exists(profile1_dir))
+            profile1_state = {
+                "calls": 0,
+                "context": None,
+                "browser": None,
+                "on_ui_thread": None,
+                "error": None,
+            }
+
+            def on_profile1_ready(*, request_context):
+                profile1_state["calls"] += 1
+                profile1_state["context"] = request_context
+                profile1_state["on_ui_thread"] = cef.IsThread(cef.TID_UI)
+                try:
+                    profile1_state["browser"] = create_page_browser(
+                            "profile1", request_context,
+                            cookie="profile1_cookie")
+                except Exception:
+                    profile1_state["error"] = traceback.format_exc()
+
+            profile1_ctx = cef.RequestContext.CreateContext(
+                    {"cache_path": profile1_dir},
+                    on_initialized=on_profile1_ready)
+            self.assertTrue(same_path(profile1_ctx.GetCachePath(),
+                                      profile1_dir))
+            # Check invalid settings with a valid callback before pumping the
+            # loop so an erroneously queued callback would fire below.
+            bad_settings_calls = []
+            with self.assertRaises(ValueError):
+                cef.RequestContext.CreateContext(
+                        {"unknown": 1},
+                        on_initialized=lambda *, request_context:
+                                bad_settings_calls.append(request_context))
+            completed = run_message_loop_until(
+                    lambda: profile1_state["error"] is not None
+                    or (profile1_state["calls"] >= 1
+                        and (profile1_state["browser"] is None
+                             or "profile1" in server.reports)))
+            self.assertTrue(completed, "Timed out waiting for Profile1")
+            self.assertIsNone(profile1_state["error"], profile1_state["error"])
+            self.assertEqual(profile1_state["calls"], 1)
+            self.assertTrue(profile1_state["on_ui_thread"])
+            self.assertTrue(profile1_state["context"].IsSame(profile1_ctx))
+            self.assertFalse(profile1_state["context"].IsGlobal())
+            self.assertTrue(same_path(profile1_state["context"].GetCachePath(),
+                                      profile1_dir))
+            self.assertIsNotNone(profile1_state["browser"])
+            self.assertTrue(
+                    profile1_state["browser"].GetRequestContext().IsSame(
+                            profile1_ctx))
+            self.assertEqual(server.reports["profile1"]["cookies_after"],
+                             "profile1_cookie=1")
+
+            # on_initialized: exception is forwarded to sys.excepthook
+            hook_calls = []
+            old_excepthook = sys.excepthook
+
+            def capture_excepthook(exc_type, exc_value, exc_tb):
+                hook_calls.append((exc_type, str(exc_value)))
+
+            def raise_in_callback(*, request_context):
+                raise RuntimeError("init callback boom")
+
+            try:
+                sys.excepthook = capture_excepthook
+                cef.RequestContext.CreateContext(
+                        on_initialized=raise_in_callback)
+                completed = run_message_loop_until(lambda: bool(hook_calls))
+            finally:
+                sys.excepthook = old_excepthook
+            self.assertTrue(completed, "Timed out waiting for excepthook")
+            self.assertEqual(hook_calls, [(RuntimeError, "init callback boom")])
+
+            # After the Profile1 and excepthook loop work, verify no callback
+            # fired twice and the rejected invalid-settings callback never ran.
+            self.assertEqual(len(inmem_calls), 1)
+            self.assertEqual(len(default_calls), 1)
+            self.assertEqual(len(nested_calls), 1)
+            self.assertEqual(profile1_state["calls"], 1)
+            self.assertEqual(bad_settings_calls, [])
+            subtest_message("on_initialized ok")
 
             # Invalid arguments
             for args, exception in [
@@ -313,9 +468,12 @@ class RequestContextTest_IsolatedTest(unittest.TestCase):
                     (({"cache_path": 1},), TypeError),
                     (({"cache_path": b""},), TypeError),
                     (({"accept_language_list": None},), TypeError),
-                    (({"cookieable_schemes_list": 1},), TypeError)]:
+                    (({"cookieable_schemes_list": 1},), TypeError),
+                    ((None, 123), TypeError)]:
                 with self.assertRaises(exception, msg=repr(args)):
                     cef.RequestContext.CreateContext(*args)
+            with self.assertRaises(TypeError):
+                cef.RequestContext.CreateContext(on_initialized=123)
             with self.assertRaisesRegex(Exception, "cannot instantiate"):
                 cef.RequestContext()
             for method in [incognito.IsSame, incognito.IsSharingWith]:
@@ -330,20 +488,42 @@ class RequestContextTest_IsolatedTest(unittest.TestCase):
                                       WebRequestClient(), request_context=1)
             subtest_message("invalid arguments ok")
 
-        run_checks()
+        try:
+            run_checks()
+        finally:
+            # Python RequestContext locals dropped when run_checks() returned.
+            while browsers:
+                browsers.pop().CloseBrowser(True)
+            do_message_loop_work(25)
 
-        # Python RequestContext locals dropped when run_checks() returned.
-        while browsers:
-            browsers.pop().CloseBrowser(True)
-        do_message_loop_work(25)
+        # Queue a callback immediately before Shutdown() without pumping the
+        # loop: it must be discarded without running and its reference cleared.
+        shutdown_cb_calls = []
+
+        def shutdown_cb(*, request_context):
+            shutdown_cb_calls.append(request_context)
+
+        shutdown_cb_ref = weakref.ref(shutdown_cb)
+        cef.RequestContext.CreateContext(on_initialized=shutdown_cb)
+        del shutdown_cb
+        self.assertIsNotNone(shutdown_cb_ref())
+
         shutdown_cef()
+        self.assertEqual(shutdown_cb_calls, [])
+        self.assertIsNone(shutdown_cb_ref())
+
+        # CreateContext() must reject calls after Shutdown()
+        with self.assertRaisesRegex(Exception, "Shutdown"):
+            cef.RequestContext.CreateContext(
+                    on_initialized=lambda *, request_context: None)
         subtest_message("cef.Shutdown() ok")
 
-        # Confirm global_cookie is in Default and none of the checked
-        # in-memory cookie names appear in discovered Cookies DBs under
-        # root_cache_path.
+        # Confirm global_cookie is in Default, profile1_cookie is in Profile1,
+        # and none of the checked in-memory cookie names appear in discovered
+        # Cookies DBs under root_cache_path.
         disk_cookies = read_profile_cookies(root_cache_path)
         self.assertEqual(disk_cookies.get("Default"), {"global_cookie"})
+        self.assertEqual(disk_cookies.get("Profile1"), {"profile1_cookie"})
         in_memory = {"incognito_cookie", "web_request_cookie",
                      "blocked_cookie", "http_only_cookie"}
         for profile, names in disk_cookies.items():

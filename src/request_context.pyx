@@ -5,6 +5,7 @@
 include "cefpython.pyx"
 
 cimport cef_types
+from libc.stdint cimport int64_t
 
 # -----------------------------------------------------------------------------
 # Request context settings
@@ -66,6 +67,37 @@ cdef void SetRequestContextSettings(
                              " settings key: %s" % key)
 
 # -----------------------------------------------------------------------------
+# RequestContext initialization callbacks
+# -----------------------------------------------------------------------------
+
+# Strong references kept until CEF fires OnRequestContextInitialized (or
+# creation fails / Shutdown() runs), so callers can pass inline lambdas or
+# functions without retaining a separate reference.
+cdef dict g_requestContextInitCallbacks = {}
+cdef int64_t g_requestContextInitCallbackMaxId = 0
+
+cdef public void RequestContextHandler_OnRequestContextInitialized(
+        int64_t initCallbackId,
+        CefRefPtr[CefRequestContext] cefRequestContext
+        ) noexcept with gil:
+    cdef object callback
+    cdef PyRequestContext pyRequestContext
+    try:
+        callback = g_requestContextInitCallbacks.pop(initCallbackId, None)
+        if callback is not None and not g_cef_shutting_down:
+            pyRequestContext = CreatePyRequestContext(cefRequestContext)
+            callback(request_context=pyRequestContext)
+    except:
+        (exc_type, exc_value, exc_trace) = sys.exc_info()
+        sys.excepthook(exc_type, exc_value, exc_trace)
+
+cdef void CheckRequestContextCreateAllowed() except *:
+    if not g_cef_initialized_successfully or g_cef_shutting_down:
+        raise Exception("RequestContext.CreateContext() failed:"
+                        " cef.Initialize() was not called, failed, or"
+                        " cef.Shutdown() has begun")
+
+# -----------------------------------------------------------------------------
 # RequestContext
 # -----------------------------------------------------------------------------
 
@@ -92,22 +124,44 @@ class RequestContext(object):
         return CreatePyRequestContext(cefRequestContext)
 
     @staticmethod
-    def CreateContext(settings=None):
+    def CreateContext(settings=None, on_initialized=None):
+        global g_requestContextInitCallbackMaxId
         if settings is None:
             settings = {}
         elif not isinstance(settings, dict):
             raise TypeError("RequestContext.CreateContext() failed: settings"
                             " must be a dict")
-        if not g_cef_initialized_successfully:
-            raise Exception("RequestContext.CreateContext() failed:"
-                            " cef.Initialize() was not called or failed")
+        if on_initialized is not None and not callable(on_initialized):
+            raise TypeError("RequestContext.CreateContext() failed:"
+                            " on_initialized must be callable")
+        CheckRequestContextCreateAllowed()
         cdef CefRequestContextSettings cefSettings
         SetRequestContextSettings(settings, &cefSettings)
-        cdef CefRefPtr[CefRequestContext] cefRequestContext = (
-                CefRequestContext.CreateContext(
-                        cefSettings,
-                        <CefRefPtr[CefRequestContextHandler]?>nullptr))
-        return CreatePyRequestContext(cefRequestContext)
+        # Re-check after SetRequestContextSettings(), since custom __fspath__
+        # or dict subclasses can execute arbitrary Python (e.g. Shutdown()).
+        CheckRequestContextCreateAllowed()
+        cdef int64_t initCallbackId = 0
+        cdef CefRefPtr[CefRequestContextHandler] cefHandler = (
+                <CefRefPtr[CefRequestContextHandler]?>nullptr)
+        if on_initialized is not None:
+            initCallbackId = g_requestContextInitCallbackMaxId + 1
+            # Allocate the native handler before inserting into the registry so
+            # an allocation error cannot leave a stale callback entry behind.
+            cefHandler = <CefRefPtr[CefRequestContextHandler]?>new \
+                    RequestContextHandler(initCallbackId)
+            g_requestContextInitCallbackMaxId = initCallbackId
+        cdef CefRefPtr[CefRequestContext] cefRequestContext
+        try:
+            if initCallbackId:
+                g_requestContextInitCallbacks[initCallbackId] = on_initialized
+            with nogil:
+                cefRequestContext = CefRequestContext.CreateContext(
+                        cefSettings, cefHandler)
+            return CreatePyRequestContext(cefRequestContext)
+        except:
+            if initCallbackId:
+                g_requestContextInitCallbacks.pop(initCallbackId, None)
+            raise
 
 # -----------------------------------------------------------------------------
 # PyRequestContext

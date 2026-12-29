@@ -21,7 +21,7 @@ cdef extern from "include/cef_request_context.h":
         @staticmethod
         CefRefPtr[CefRequestContext] CreateContext(
                 const CefRequestContextSettings& settings,
-                CefRefPtr[CefRequestContextHandler] handler)
+                CefRefPtr[CefRequestContextHandler] handler) nogil
         # Creates a context that shares storage with |other|.
         @staticmethod
         CefRefPtr[CefRequestContext] CreateContext(

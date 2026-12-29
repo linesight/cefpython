@@ -113,6 +113,7 @@ Call this function after [cefpython](cefpython.md).Initialize().
 | Parameter | Type |
 | --- | --- |
 | settings | [RequestContextSettings](RequestContextSettings.md) |
+| on_initialized | callable |
 | __Return__ | static [RequestContext](RequestContext.md) |
 
 All parameters are optional.
@@ -122,17 +123,49 @@ given, or its `cache_path` is empty, the context is in
 [incognito mode](#incognito-mode). A context with a non-empty `cache_path`
 stores its data on disk in that directory instead, which is how an application
 can have several profiles, for example one for each user. The data of such
-a context is kept between runs of the application, and is separate from the
-global context and from the other contexts.
+a context is kept between runs of the application. Contexts using different
+directories are isolated from each other and from the global context; contexts
+using the same directory share storage.
 
-An in-memory context is ready to use right after this call, so it can be
-passed to CreateBrowserSync() right away. A context with a new directory in
-`cache_path` may need some time to initialize, and CreateBrowserSync() logs an
-error and returns None until it has. Run the message loop for a short time and
-call CreateBrowserSync() again. A context with the "Default" directory of
-`root_cache_path` shares its storage with the global context, and is ready
-right away. See [cache_path](RequestContextSettings.md#cache_path) for the
-requirements of the path.
+An in-memory context, or one using the `"Default"` directory of
+`root_cache_path` (which shares storage with the global context), is ready to
+use right after this call. A context with another disk-backed `cache_path`
+(whether new or existing) may initialize asynchronously, and
+CreateBrowserSync() logs an error and returns None until it has finished. See
+[cache_path](RequestContextSettings.md#cache_path) for the requirements of
+the path.
+
+Pass `on_initialized` (default `None`; non-callable raises `TypeError`) to be
+notified once on the UI thread with keyword argument `request_context` (a
+separate wrapper where `IsSame()` returns True compared with the returned
+context):
+
+```python
+def on_initialized(*, request_context):
+    cef.CreateBrowserSync(url=url, request_context=request_context)
+
+context = cef.RequestContext.CreateContext(
+    {"cache_path": profile_dir},
+    on_initialized=on_initialized)
+```
+
+Note: In CEF 147, `on_initialized` carries no success/failure status and does
+not guarantee disk persistence. If native profile initialization fails, CEF
+still posts `OnRequestContextInitialized` with a destroyed context, and
+passing that context to `CreateBrowserSync()` can trigger a fatal native check.
+
+CEF 147 always posts this notification asynchronously to the UI thread
+(including for immediately ready contexts), so the message loop must run for
+it to be delivered. Use the `request_context` argument supplied to the
+callback rather than relying on assignment of the return value.
+
+CEF Python retains the callable until it runs, creation fails, or
+[cefpython](cefpython.md).Shutdown() begins, so inline lambdas work without
+keeping a separate reference. Dropping the returned `RequestContext` wrapper
+does not cancel a queued notification. Callback exceptions are forwarded to
+`sys.excepthook` and do not propagate from `CreateContext()`. Pending
+callbacks are discarded when `Shutdown()` begins, and `CreateContext()` raises
+during or after shutdown.
 
 Call this function after [cefpython](cefpython.md).Initialize(). To release
 the context delete all references to it, after closing the browsers that use

@@ -313,6 +313,7 @@ cdef unique_ptr[MainMessageLoopExternalPump] g_external_message_pump
 cdef py_bool g_MessageLoop_called = False
 cdef py_bool g_MessageLoopWork_called = False
 cdef py_bool g_cef_initialized_successfully = False
+cdef py_bool g_cef_shutting_down = False
 
 cdef dict g_globalClientCallbacks = {}
 
@@ -871,10 +872,10 @@ def CreateBrowserSync(windowInfo=None,
     if not cefBrowser or not cefBrowser.get():
         if pyRequestContext is not None and pyRequestContext.GetCachePath():
             # CEF fails silently when the context is not initialized yet.
-            Error("CefBrowser::CreateBrowserSync() failed. A request context"
-                  " with a non-empty cache_path might not be initialized yet;"
-                  " only an in-memory one (empty cache_path) is ready right"
-                  " after RequestContext.CreateContext()")
+            Error("CefBrowser::CreateBrowserSync() failed. The request context"
+                  " may still be initializing; for disk-backed contexts, call"
+                  " CreateBrowserSync() from the on_initialized callback"
+                  " passed to RequestContext.CreateContext()")
         else:
             Error("CefBrowser::CreateBrowserSync() failed")
         return None
@@ -895,8 +896,8 @@ def CreateBrowserSync(windowInfo=None,
 
     # Request context - part 2/2.
     if pyRequestContext is not None:
-        # Nothing to do, the request context was passed by the app and
-        # RequestContextHandler was not used.
+        # Nothing to do: RequestContextHandler (if any) was attached when the
+        # caller created the context, not here.
         pass
     elif g_applicationSettings["unique_request_context_per_browser"]:
         requestContextHandler.get().SetBrowser(cefBrowser)
@@ -967,7 +968,18 @@ def QuitMessageLoop():
         CefQuitMessageLoop()
 
 def Shutdown():
+    global g_cef_shutting_down, g_cef_initialized_successfully
+    # Guard against re-entry (e.g. a __del__ or weakref callback triggered by
+    # clearing g_requestContextInitCallbacks calling Shutdown()).
+    if g_cef_shutting_down:
+        return
+    g_cef_shutting_down = True
     Debug("Shutdown()")
+
+    # Drop any pending init callbacks before pumping the message loop so they
+    # cannot fire during teardown (e.g. creating a browser after browsers_list
+    # is built).
+    g_requestContextInitCallbacks.clear()
 
     # Run some message loop work, force closing browsers and then run
     # some message loop work again for the browsers to close cleanly.
@@ -1066,6 +1078,8 @@ def Shutdown():
     Debug("CefShutdown()")
     with nogil:
         CefShutdown()
+
+    g_cef_initialized_successfully = False
 
     # Additional cleanup on Mac, see util_mac.mm.
     IF UNAME_SYSNAME == "Darwin":
